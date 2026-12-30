@@ -1,0 +1,66 @@
+#!/bin/bash
+# Cleanly switch Omarchy's dictation stack between TinyASR (0 VRAM) and Superwhisper (if installed).
+# Usage:
+#   tinyasr-dictation-switch tinyasr
+#   tinyasr-dictation-switch superwhisper
+#   tinyasr-dictation-switch status
+
+set -euo pipefail
+
+cmd="${1:-status}"
+
+notify() {
+  notify-send -a "TinyASR" -u low -t 3000 "$1" "$2" >/dev/null 2>&1 || true
+}
+
+case "$cmd" in
+  tinyasr)
+    systemctl --user enable --now tinyasr-dictate.service
+    if command -v omarchy-dictation-use >/dev/null 2>&1; then
+      omarchy-dictation-use tinyasr
+    fi
+    if systemctl --user list-unit-files superwhisper.service >/dev/null 2>&1; then
+      systemctl --user disable --now superwhisper.service 2>/dev/null || true
+    fi
+    if command -v hyprctl >/dev/null 2>&1; then
+      hyprctl reload >/dev/null 2>&1 || true
+    fi
+    echo "Switched dictation to: tinyasr (0 VRAM CPU mode)"
+    notify "Dictation → TinyASR" "TinyASR is active (0 MB VRAM)"
+    ;;
+
+  superwhisper)
+    if ! command -v superwhisper >/dev/null 2>&1; then
+      echo "Superwhisper is not installed on this machine." >&2
+      exit 1
+    fi
+    if command -v omarchy-dictation-use >/dev/null 2>&1; then
+      omarchy-dictation-use superwhisper
+    fi
+    if command -v hyprctl >/dev/null 2>&1; then
+      hyprctl reload >/dev/null 2>&1 || true
+    fi
+    systemctl --user disable --now tinyasr-dictate.service 2>/dev/null || true
+    systemctl --user enable --now superwhisper.service
+    echo "Switched dictation back to: superwhisper"
+    notify "Dictation → Superwhisper" "Superwhisper restored"
+    ;;
+
+  status)
+    active=$(omarchy-default-dictation 2>/dev/null || echo "unset")
+    ta_state=$(systemctl --user is-active tinyasr-dictate.service 2>/dev/null || echo "inactive")
+    tray_state=$(systemctl --user is-active tinyasr-tray.service 2>/dev/null || echo "inactive")
+    echo "Active Omarchy dictation backend: $active"
+    echo "tinyasr-dictate.service:          $ta_state"
+    echo "tinyasr-tray.service:             $tray_state"
+    if command -v superwhisper >/dev/null 2>&1; then
+      sw_state=$(systemctl --user is-active superwhisper.service 2>/dev/null || echo "inactive")
+      echo "superwhisper.service:             $sw_state"
+    fi
+    ;;
+
+  *)
+    echo "Usage: tinyasr-dictation-switch <tinyasr|superwhisper|status>" >&2
+    exit 1
+    ;;
+esac

@@ -1,0 +1,15 @@
+[package]
+name = "tinyasr-dictate"
+version = "2.1.0"
+edition = "2024"
+license = "Apache-2.0"
+description = "Lightweight on-device CPU push-to-talk dictation daemon for Omarchy/Hyprland using Telegram TinyASR"
+
+[dependencies]
+tinyasr = { path = "tinyasr-lib" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"

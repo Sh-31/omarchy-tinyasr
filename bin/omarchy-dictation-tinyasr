@@ -1,0 +1,24 @@
+#!/bin/bash
+# Omarchy dictation backend adapter for TinyASR.
+# Activate with: omarchy-dictation-use tinyasr
+
+set -euo pipefail
+
+case "${1:-}" in
+  start)
+    exec tinyasr-dictate start
+    ;;
+  stop)
+    if ! systemctl --user is-active --quiet tinyasr-dictate.service; then
+      exit 0
+    fi
+    exec tinyasr-dictate stop
+    ;;
+  toggle)
+    exec tinyasr-dictate toggle
+    ;;
+  *)
+    echo "Usage: omarchy-dictation-tinyasr <start|stop|toggle>" >&2
+    exit 1
+    ;;
+esac

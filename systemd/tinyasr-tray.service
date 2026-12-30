@@ -1,0 +1,16 @@
+[Unit]
+Description=TinyASR System Tray Icon (for Omarchy Tray Drawer)
+After=graphical-session.target tinyasr-dictate.service
+BindsTo=tinyasr-dictate.service
+PartOf=tinyasr-dictate.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 %h/.local/bin/tinyasr-tray
+Restart=on-failure
+RestartSec=2
+Environment=QT_QPA_PLATFORM=wayland
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+
+[Install]
+WantedBy=tinyasr-dictate.service

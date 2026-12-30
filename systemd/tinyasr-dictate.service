@@ -1,0 +1,14 @@
+[Unit]
+Description=TinyASR Lightweight Native Push-to-Talk Dictation Daemon
+After=graphical-session.target pipewire-pulse.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tinyasr-dictate daemon --threads 4
+Restart=on-failure
+RestartSec=2
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
+
+[Install]
+WantedBy=graphical-session.target

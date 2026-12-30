@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check repository hygiene
+        run: |
+          set -euo pipefail
+          # No symlinks
+          if [ -n "$(find . -name .git -prune -o -type l -print)" ]; then
+            echo "Error: symlinks are not allowed"
+            exit 1
+          fi
+          # No hardcoded personal home paths in plugin code
+          if grep -rnE "/home/[a-zA-Z0-9._-]+/" --exclude-dir=.git --exclude-dir=target --exclude-dir=tinyasr-lib --exclude=ci.yml .; then
+            echo "Error: hardcoded personal path detected"
+            exit 1
+          fi
+          # Validate manifest.json structure and entryPoints
+          python3 - <<'PY'
+          import json, pathlib, sys
+          m = json.loads(pathlib.Path("manifest.json").read_text())
+          assert m["schemaVersion"] == 1
+          assert m["id"] == "io.github.sh-31.tinyasr"
+          assert not m["id"].startswith("omarchy.")
+          for k, path in m["entryPoints"].items():
+              p = pathlib.Path(path)
+              assert p.is_file(), f"Missing entryPoint {k}: {path}"
+          for req in ("README.md", "LICENSE", "preview.png", "i18n/en.json"):
+              assert pathlib.Path(req).is_file(), f"Missing required file: {req}"
+          json.loads(pathlib.Path("i18n/en.json").read_text())
+          print("manifest.json and required files OK")
+          PY
+
+      - name: Syntax check scripts
+        run: |
+          bash -n install.sh uninstall.sh bin/omarchy-dictation-tinyasr bin/tinyasr-dictation-switch
+          python3 -m py_compile bin/tinyasr-tray
+
+      - name: Rust unit tests and release check
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run cargo test and check
+        working-directory: daemon
+        run: |
+          cargo test --locked || cargo test
+          cargo check --release

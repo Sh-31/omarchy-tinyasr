@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.sh-31.tinyasr",
+  "name": "TinyASR Dictation",
+  "version": "1.0.0",
+  "author": "Sh-31",
+  "license": "Apache-2.0",
+  "description": "Private, zero-VRAM on-device CPU dictation for Omarchy powered by Telegram TinyASR (75 languages), with a live recording overlay, floating control panel, and optional bar/tray access.",
+  "kinds": [
+    "service",
+    "panel",
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "service": "Service.qml",
+    "panel": "ControlOverlay.qml",
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "TinyASR",
+    "description": "Quick status badge and toggle for TinyASR on-device dictation.",
+    "category": "Tools",
+    "allowMultiple": false,
+    "defaultSection": "right",
+    "defaults": {
+      "showBadge": true
+    },
+    "schema": [
+      {
+        "key": "showBadge",
+        "type": "boolean",
+        "label": "Show language badge in bar",
+        "defaultValue": true
+      }
+    ]
+  }
+}
