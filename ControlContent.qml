@@ -173,7 +173,7 @@ Column {
           cursorShape: Qt.PointingHandCursor
           onClicked: {
             if (!svc) return
-            svc.copyText(svc.lastText)
+            svc.copyLast()
             content.copiedNotice = i18n.t("copied")
             copiedClearTimer.restart()
           }
@@ -573,6 +573,7 @@ Column {
           model: svc ? svc.historyList : []
           BorderSurface {
             required property var modelData
+            required property int index
             width: parent.width
             height: entryCol.implicitHeight + Style.space(14)
             radius: Style.cornerRadius
@@ -610,7 +611,7 @@ Column {
               cursorShape: Qt.PointingHandCursor
               onClicked: {
                 if (!svc) return
-                svc.copyText(String(modelData.text || ""))
+                svc.copyHistoryItem(index)
                 content.copiedNotice = i18n.t("copied")
                 copiedClearTimer.restart()
               }

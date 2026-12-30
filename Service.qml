@@ -180,8 +180,12 @@ Item {
     else if (key === "history_enabled") historyEnabled = (val === "on")
     exec(["set", key, String(val)])
   }
-  function copyText(txt) {
-    if (txt && txt.length > 0) exec(["copy", txt])
+  function copyLast() {
+    exec(["copy-last"])
+  }
+  function copyHistoryItem(index) {
+    var idx = Math.max(0, Math.floor(Number(index)))
+    exec(["history", "copy", String(idx)])
   }
   function addVocab(phrase) {
     var t = String(phrase || "").trim()

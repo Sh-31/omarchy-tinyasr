@@ -3,6 +3,7 @@ use std::env;
 use std::f32::consts::PI;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,47 +15,88 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tinyasr::{Event, Models, Options, Session, Transcription, Word};
 
-const HF_MODELS_BASE: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models/";
+// Immutable Hugging Face commit for TelegramMessenger/TinyASR models (never a mutable branch).
+const HF_MODELS_COMMIT: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
+const HF_MODELS_BASE: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/";
 
-// Official TinyASR runtime model packs (strict allowlist for safe downloads).
-const OFFICIAL_PACKS: &[(&str, &str)] = &[
-    ("en-ru-uk", "English, Russian, Ukrainian (~33 MB)"),
-    ("ar", "Arabic MSA + 11 Dialects (~31 MB)"),
-    ("en-es-it-pt", "Spanish, Italian, Portuguese (~32 MB)"),
-    ("fr-de", "French, German (~32 MB)"),
-    ("zh", "Chinese Simplified & Traditional (~37 MB)"),
-    ("ja", "Japanese (~39 MB)"),
-    ("ko", "Korean (~38 MB)"),
-    ("hi-mr-ur", "Hindi, Marathi, Urdu (~32 MB)"),
-    ("tr-az", "Turkish, Azerbaijani (~31 MB)"),
-    ("fa", "Persian (~36 MB)"),
-    ("he", "Hebrew (~38 MB)"),
-    ("id-ms", "Indonesian, Malay (~31 MB)"),
-    ("vi", "Vietnamese (~37 MB)"),
-    ("pl-cs-sk", "Polish, Czech, Slovak (~32 MB)"),
-    ("nl-sv-no-da-is-af", "Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans (~38 MB)"),
-    ("bg-sr-hr-bs-sl-mk", "Bulgarian, Serbian, Croatian, Bosnian, Slovenian, Macedonian (~37 MB)"),
-    ("ro-sq", "Romanian, Albanian (~37 MB)"),
-    ("el", "Greek (~36 MB)"),
-    ("hu-fi-et", "Hungarian, Finnish, Estonian (~38 MB)"),
-    ("lt-lv", "Lithuanian, Latvian (~37 MB)"),
-    ("ka-hy", "Georgian, Armenian (~37 MB)"),
-    ("kk-ky", "Kazakh, Kyrgyz (~38 MB)"),
-    ("uz", "Uzbek (~34 MB)"),
-    ("th-lo", "Thai, Lao (~37 MB)"),
-    ("ta-te-kn-ml", "Tamil, Telugu, Kannada, Malayalam (~39 MB)"),
-    ("gu-bn-pa-si-or-as", "Gujarati, Bengali, Punjabi, Sinhala, Odia, Assamese (~38 MB)"),
-    ("bn", "Bengali (~36 MB)"),
-    ("yue", "Cantonese (~40 MB)"),
-    ("ku", "Kurdish Kurmanji & Sorani (~37 MB)"),
-    ("am", "Amharic (~37 MB)"),
-    ("be", "Belarusian (~37 MB)"),
-    ("en-km", "Khmer (~30 MB)"),
-    ("mn", "Mongolian (~37 MB)"),
-    ("my", "Burmese (~36 MB)"),
-    ("tg", "Tajik (~37 MB)"),
-    ("tk", "Turkmen (~37 MB)"),
-    ("tt-ba", "Tatar, Bashkir (~38 MB)"),
+// Hard safety caps against oversized transfers and decompression bombs.
+const MAX_COMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB max download (largest pack is ~40 MiB)
+const MAX_DECOMPRESSED_BYTES: u64 = 96 * 1024 * 1024; // 96 MiB max unpacked output
+const MAX_STDIN_COPY_BYTES: u64 = 1024 * 1024; // 1 MiB max clipboard stdin payload
+
+#[derive(Clone, Copy)]
+struct PinnedAsset {
+    filename: &'static str,
+    gz_size: u64,
+    gz_sha256: &'static str,
+}
+
+#[derive(Clone, Copy)]
+struct OfficialPack {
+    name: &'static str,
+    desc: &'static str,
+    gz_size: u64,
+    gz_sha256: &'static str,
+}
+
+const OFFICIAL_CORE_FILES: &[PinnedAsset] = &[
+    PinnedAsset {
+        filename: "silero_vad.onnx",
+        gz_size: 1_936_861,
+        gz_sha256: "4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13",
+    },
+    PinnedAsset {
+        filename: "tinylid.bin",
+        gz_size: 3_877_996,
+        gz_sha256: "40237963d6012b31ac8a62a3efe887f0a1a1a07ed6dd99bf0b3e48b739029876",
+    },
+    PinnedAsset {
+        filename: "tinypar.tpar",
+        gz_size: 714_826,
+        gz_sha256: "cc84c450dd4e4fd84932e09f1e4154cced22ce2026a2e949d26ceeca072a4d50",
+    },
+];
+
+// Official TinyASR runtime model packs pinned to HF_MODELS_COMMIT with LFS SHA-256 digests.
+const OFFICIAL_PACKS: &[OfficialPack] = &[
+    OfficialPack { name: "en-ru-uk", desc: "English, Russian, Ukrainian (~33 MB)", gz_size: 33_400_935, gz_sha256: "5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53" },
+    OfficialPack { name: "ar", desc: "Arabic MSA + 11 Dialects (~31 MB)", gz_size: 31_288_180, gz_sha256: "ab77dcb6a17fd2b4b0d0ecf1534f6b1147ab28dbabcd6e5a4c4340bdd5eeb4e3" },
+    OfficialPack { name: "en-es-it-pt", desc: "Spanish, Italian, Portuguese (~32 MB)", gz_size: 32_201_841, gz_sha256: "7f2dcfcf16abd076769291aff538afa48ae08697c1ec69b90c7b9896f28b2e20" },
+    OfficialPack { name: "fr-de", desc: "French, German (~32 MB)", gz_size: 32_274_593, gz_sha256: "bad824503ae2250abab9004e36e863746e540209e01200a2294314e185a6b226" },
+    OfficialPack { name: "zh", desc: "Chinese Simplified & Traditional (~37 MB)", gz_size: 37_248_428, gz_sha256: "533cd1ccf30fc6f4e0308dfa81f80f0323bacc51a927c1850a24e7a8e176bb59" },
+    OfficialPack { name: "ja", desc: "Japanese (~39 MB)", gz_size: 38_764_152, gz_sha256: "a45ae9ceefd835f445129186d305162ee40a2c7603b2c8bd762e4a51cbb303d7" },
+    OfficialPack { name: "ko", desc: "Korean (~38 MB)", gz_size: 37_771_646, gz_sha256: "90628502ceb88b0d06f7d47a0d01f2a2c5be7ff5df940050c8a58837396a24f0" },
+    OfficialPack { name: "hi-mr-ur", desc: "Hindi, Marathi, Urdu (~32 MB)", gz_size: 31_845_582, gz_sha256: "e3e961db0dfb0fc7508b70015280a1e7aae97d5a458840ca08b7d475e59a94ed" },
+    OfficialPack { name: "tr-az", desc: "Turkish, Azerbaijani (~31 MB)", gz_size: 31_313_496, gz_sha256: "8c24de3262e4615cb0734a32be7ebf9e48eaddf60d9a9bfd4f95d16bb0691a78" },
+    OfficialPack { name: "fa", desc: "Persian (~36 MB)", gz_size: 35_815_690, gz_sha256: "88dce8f9af55e337f325834222808017fe5764a35e5a8ac52375b4779808e71f" },
+    OfficialPack { name: "en-fa", desc: "English, Persian (~30 MB)", gz_size: 30_111_631, gz_sha256: "026ec5da9f9eede7619f2c18e1fe2766a389dd6368f998572d2edc7cb9e36411" },
+    OfficialPack { name: "he", desc: "Hebrew (~38 MB)", gz_size: 37_799_563, gz_sha256: "dcda824d137c690816796803af6dfccaab82beb3a1d9387e446803b12aa2d365" },
+    OfficialPack { name: "id-ms", desc: "Indonesian, Malay (~31 MB)", gz_size: 31_307_736, gz_sha256: "5f4dc3a9a59b4ffbac3dfcef3cbd487c1859cb3967f38c1400e7a85230ae7eac" },
+    OfficialPack { name: "vi", desc: "Vietnamese (~37 MB)", gz_size: 36_794_068, gz_sha256: "57435cb0ccc03aabd571b15fe550dcb5474f7abc75d4e7f541aaa7d5cf6d25fe" },
+    OfficialPack { name: "pl-cs-sk", desc: "Polish, Czech, Slovak (~32 MB)", gz_size: 31_813_763, gz_sha256: "66ecf9a7b787e9dc77e8b1eb56357e38f309101ea8c531825b34961f8da891fd" },
+    OfficialPack { name: "nl-sv-no-da-is-af", desc: "Dutch, Swedish, Norwegian, Danish, Icelandic, Afrikaans (~38 MB)", gz_size: 38_278_216, gz_sha256: "f3953e13b986071c11fc333ae6d9ca973fc0a67e9364fb5203e4ac7082e8d234" },
+    OfficialPack { name: "bg-sr-hr-bs-sl-mk", desc: "Bulgarian, Serbian, Croatian, Bosnian, Slovenian, Macedonian (~37 MB)", gz_size: 36_792_910, gz_sha256: "5a0818f88129b4ca15a6e5684901329a056661d9b8b8025d69ac8bb242d9d189" },
+    OfficialPack { name: "ro-sq", desc: "Romanian, Albanian (~37 MB)", gz_size: 36_809_390, gz_sha256: "3ded1e7a2330cf38ebabbf1521d90f91ab6f3c32fbf01be009910fc190546d91" },
+    OfficialPack { name: "el", desc: "Greek (~36 MB)", gz_size: 35_845_004, gz_sha256: "d3f8672c1908d2bcc34c92ee33b32ea89deea0c0e94559b923d5b4a7f3cc2361" },
+    OfficialPack { name: "hu-fi-et", desc: "Hungarian, Finnish, Estonian (~38 MB)", gz_size: 37_774_766, gz_sha256: "1a9748a89206e1dd0d34111d36e9c26e6ce81118da9258287601adcaaebca353" },
+    OfficialPack { name: "lt-lv", desc: "Lithuanian, Latvian (~37 MB)", gz_size: 36_807_639, gz_sha256: "908d833e27a77289c20ff114b9567e45836d33eb7b79af037df649906b7d6991" },
+    OfficialPack { name: "ka-hy", desc: "Georgian, Armenian (~37 MB)", gz_size: 36_813_389, gz_sha256: "28977ea8f4dae34968e1bc8f717dc8c34773fdbad97e5991c4fa369e22e5d73b" },
+    OfficialPack { name: "kk-ky", desc: "Kazakh, Kyrgyz (~38 MB)", gz_size: 37_766_858, gz_sha256: "9af0bc3bb49824d7c5e02a9f81118b19d5d8984af75479a8ab18e8e0ccc7bd12" },
+    OfficialPack { name: "uz", desc: "Uzbek (~34 MB)", gz_size: 34_192_838, gz_sha256: "28593eb4d94907077162a508c3953913e25ee1ae7e1c49888812e86e4a955546" },
+    OfficialPack { name: "th-lo", desc: "Thai, Lao (~37 MB)", gz_size: 36_804_870, gz_sha256: "0293cfe94a3a344c308365e348570427d6436f7bcc737da961d69eedc4c2b7d8" },
+    OfficialPack { name: "ta-te-kn-ml", desc: "Tamil, Telugu, Kannada, Malayalam (~39 MB)", gz_size: 38_749_394, gz_sha256: "650a602c38c3472f0edc7aed79419fa059dc1b8887dc2e49e2333503add04853" },
+    OfficialPack { name: "gu-bn-pa-si-or-as", desc: "Gujarati, Bengali, Punjabi, Sinhala, Odia, Assamese (~38 MB)", gz_size: 38_290_793, gz_sha256: "5199fb8981ed019731d7baa1b078043607814b9c10ee76f0ef741a4583d9c83d" },
+    OfficialPack { name: "bn", desc: "Bengali (~36 MB)", gz_size: 35_834_382, gz_sha256: "acf676cdf33b97072f83224a5af7af105f1a4d86d7e448b6a4afc5d387cba791" },
+    OfficialPack { name: "yue", desc: "Cantonese (~40 MB)", gz_size: 39_728_127, gz_sha256: "8e7cce5aed5c546930259bb7f0eb5073b72194c2a403775b5b30e00c32fec29e" },
+    OfficialPack { name: "ku", desc: "Kurdish Kurmanji & Sorani (~37 MB)", gz_size: 36_787_158, gz_sha256: "142e1985f19571e75761fecd7d40d27d67f6c21090e4245cdebbb28205b08ae8" },
+    OfficialPack { name: "am", desc: "Amharic (~37 MB)", gz_size: 36_730_123, gz_sha256: "51a75b6df8bdc1b1d220015c5a9849499dfe63b8e1c59b7e9d4fa5777f6bb827" },
+    OfficialPack { name: "be", desc: "Belarusian (~37 MB)", gz_size: 36_771_925, gz_sha256: "550c75a2e67f7d9a8f9a294a30d174ea3d4e6823035ce7905581f034c406f744" },
+    OfficialPack { name: "en-km", desc: "Khmer (~30 MB)", gz_size: 30_127_841, gz_sha256: "3c967ecf85208ef859f8610084df306b844f01a82f072aeda1413f960774d590" },
+    OfficialPack { name: "mn", desc: "Mongolian (~37 MB)", gz_size: 36_715_471, gz_sha256: "4ad0c074a4996f2e7de27a96504b5967fb53dc218b1c701c7c7b34d87f50f295" },
+    OfficialPack { name: "my", desc: "Burmese (~36 MB)", gz_size: 35_838_550, gz_sha256: "d0deec7b8c745e5f66424c3b98e745d300b0c5f881372a040216dfcbdffda7ce" },
+    OfficialPack { name: "tg", desc: "Tajik (~37 MB)", gz_size: 36_742_394, gz_sha256: "362f72d70df36b7c7dfeb78b440165d2c3035468dcb39eed0997aa371ebe2f69" },
+    OfficialPack { name: "tk", desc: "Turkmen (~37 MB)", gz_size: 36_778_359, gz_sha256: "17c8a03f92f6a80f3d20536fea81b685b8fe801f7b2226c767cf0f27fb27c967" },
+    OfficialPack { name: "tt-ba", desc: "Tatar, Bashkir (~38 MB)", gz_size: 37_754_681, gz_sha256: "3417ec872ce7cd9fff0935534a01d788d05b66d5c3e1b6c84f2b46d020442052" },
 ];
 
 fn lang_label(code: &str) -> String {
@@ -416,13 +458,210 @@ impl ModelRegistry {
     }
 }
 
-// ---------- Model Downloader (Allowlisted Hugging Face Packs, Data Only) ----------
+// ---------- Pure-Rust SHA-256 & Verified Bounded Model Downloader ----------
 
-fn is_valid_pack(name: &str) -> bool {
-    OFFICIAL_PACKS.iter().any(|(p, _)| *p == name)
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_bits: u64,
 }
 
-fn download_and_gunzip(filename: &str, dest_dir: &Path) -> Result<PathBuf, String> {
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_bits: 0,
+        }
+    }
+
+    fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            let j = i * 4;
+            w[i] = u32::from_be_bytes([block[j], block[j + 1], block[j + 2], block[j + 3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        state[0] = state[0].wrapping_add(a);
+        state[1] = state[1].wrapping_add(b);
+        state[2] = state[2].wrapping_add(c);
+        state[3] = state[3].wrapping_add(d);
+        state[4] = state[4].wrapping_add(e);
+        state[5] = state[5].wrapping_add(f);
+        state[6] = state[6].wrapping_add(g);
+        state[7] = state[7].wrapping_add(h);
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_bits = self.total_bits.wrapping_add((data.len() as u64) * 8);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                let block = self.buf;
+                Self::compress(&mut self.state, &block);
+                self.buf_len = 0;
+            }
+        }
+        while data.len() >= 64 {
+            let mut block = [0u8; 64];
+            block.copy_from_slice(&data[..64]);
+            Self::compress(&mut self.state, &block);
+            data = &data[64..];
+        }
+        if !data.is_empty() {
+            self.buf[..data.len()].copy_from_slice(data);
+            self.buf_len = data.len();
+        }
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_bits;
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            for b in &mut self.buf[self.buf_len..64] {
+                *b = 0;
+            }
+            let block = self.buf;
+            Self::compress(&mut self.state, &block);
+            self.buf_len = 0;
+        }
+        for b in &mut self.buf[self.buf_len..56] {
+            *b = 0;
+        }
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        let block = self.buf;
+        Self::compress(&mut self.state, &block);
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{word:08x}");
+        }
+        hex
+    }
+}
+
+fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<(u64, String), String> {
+    let mut f = fs::File::open(path)
+        .map_err(|e| format!("cannot open {} for verification: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        let n = f
+            .read(&mut buf)
+            .map_err(|e| format!("read error verifying {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(format!(
+                "downloaded file {} exceeded hard cap of {} bytes",
+                path.display(),
+                max_bytes
+            ));
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((total, hasher.finalize_hex()))
+}
+
+fn copy_bounded_stream<R: Read, W: Write>(
+    reader: &mut R,
+    writer: &mut W,
+    max_bytes: u64,
+) -> Result<u64, String> {
+    let mut buf = [0u8; 65536];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("decompression read error: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > max_bytes {
+            return Err(format!(
+                "decompressed output exceeded hard cap of {max_bytes} bytes"
+            ));
+        }
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("decompression write error: {e}"))?;
+    }
+    writer
+        .flush()
+        .map_err(|e| format!("decompression flush error: {e}"))?;
+    Ok(total)
+}
+
+fn find_official_pack(name: &str) -> Option<&'static OfficialPack> {
+    OFFICIAL_PACKS.iter().find(|p| p.name == name)
+}
+
+fn is_valid_pack(name: &str) -> bool {
+    find_official_pack(name).is_some()
+}
+
+fn download_and_gunzip(
+    filename: &str,
+    gz_size: u64,
+    gz_sha256: &str,
+    dest_dir: &Path,
+) -> Result<PathBuf, String> {
+    if gz_size > MAX_COMPRESSED_BYTES {
+        return Err(format!("asset {filename} exceeds max compressed cap"));
+    }
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
     let gz_name = format!("{filename}.gz");
@@ -430,10 +669,31 @@ fn download_and_gunzip(filename: &str, dest_dir: &Path) -> Result<PathBuf, Strin
     let gz_tmp = dest_dir.join(format!("{gz_name}.part"));
     let out_path = dest_dir.join(filename);
     let out_tmp = dest_dir.join(format!("{filename}.part"));
+    let _ = fs::remove_file(&gz_tmp);
+    let _ = fs::remove_file(&out_tmp);
 
-    eprintln!("[tinyasr-dictate] Downloading {url} ...");
+    let max_filesize_arg = gz_size.min(MAX_COMPRESSED_BYTES).to_string();
+    eprintln!(
+        "[tinyasr-dictate] Downloading {gz_name} (pinned commit {}) ...",
+        &HF_MODELS_COMMIT[..12]
+    );
     let status = Command::new("curl")
-        .args(["-fL", "--progress-bar", "-o"])
+        .args([
+            "-fL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "300",
+            "--max-filesize",
+            &max_filesize_arg,
+            "--progress-bar",
+            "-o",
+        ])
         .arg(&gz_tmp)
         .arg(&url)
         .status()
@@ -443,21 +703,73 @@ fn download_and_gunzip(filename: &str, dest_dir: &Path) -> Result<PathBuf, Strin
         return Err(format!("failed to download {gz_name} (curl exit {status})"));
     }
 
-    let out_file = fs::File::create(&out_tmp)
-        .map_err(|e| format!("cannot create {}: {e}", out_tmp.display()))?;
-    let dec = Command::new("gzip")
+    // Independently verify exact compressed size and SHA-256 digest before decompressing.
+    let (actual_size, actual_sha) = match sha256_file_bounded(&gz_tmp, MAX_COMPRESSED_BYTES) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(&gz_tmp);
+            return Err(e);
+        }
+    };
+    if actual_size != gz_size {
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(format!(
+            "size mismatch for {gz_name}: expected {gz_size} bytes, got {actual_size}"
+        ));
+    }
+    if actual_sha != gz_sha256 {
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(format!(
+            "SHA-256 mismatch for {gz_name}: expected {gz_sha256}, got {actual_sha}"
+        ));
+    }
+
+    // Decompress with a hard output byte cap to prevent decompression bombs.
+    let mut child = Command::new("gzip")
         .arg("-dc")
         .arg(&gz_tmp)
-        .stdout(Stdio::from(out_file))
-        .status()
-        .map_err(|e| format!("gzip failed: {e}"))?;
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| {
+            let _ = fs::remove_file(&gz_tmp);
+            format!("gzip failed: {e}")
+        })?;
+    let mut out_file = fs::File::create(&out_tmp).map_err(|e| {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&gz_tmp);
+        format!("cannot create {}: {e}", out_tmp.display())
+    })?;
+    let copy_res = match child.stdout.take() {
+        Some(mut stdout) => copy_bounded_stream(&mut stdout, &mut out_file, MAX_DECOMPRESSED_BYTES),
+        None => Err("failed to capture gzip stdout".to_string()),
+    };
+    if let Err(e) = copy_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&gz_tmp);
+        let _ = fs::remove_file(&out_tmp);
+        return Err(format!("failed to decompress {gz_name}: {e}"));
+    }
+    let dec = child.wait().map_err(|e| {
+        let _ = fs::remove_file(&gz_tmp);
+        let _ = fs::remove_file(&out_tmp);
+        format!("gzip wait failed: {e}")
+    })?;
     let _ = fs::remove_file(&gz_tmp);
     if !dec.success() {
         let _ = fs::remove_file(&out_tmp);
-        return Err(format!("failed to decompress {gz_name}"));
+        return Err(format!("failed to decompress {gz_name} (gzip exit {dec})"));
     }
-    fs::rename(&out_tmp, &out_path)
-        .map_err(|e| format!("cannot move {} -> {}: {e}", out_tmp.display(), out_path.display()))?;
+    fs::rename(&out_tmp, &out_path).map_err(|e| {
+        let _ = fs::remove_file(&out_tmp);
+        format!(
+            "cannot move {} -> {}: {e}",
+            out_tmp.display(),
+            out_path.display()
+        )
+    })?;
     Ok(out_path)
 }
 
@@ -467,11 +779,12 @@ fn run_models_cli(args: &[String]) -> Result<(), String> {
     match sub {
         "list" => {
             println!("Models directory: {}", dir.display());
+            println!("Pinned commit:    {}", HF_MODELS_COMMIT);
             println!();
-            for (pack, desc) in OFFICIAL_PACKS {
-                let installed = dir.join(format!("{pack}.tzf")).exists();
+            for pack in OFFICIAL_PACKS {
+                let installed = dir.join(format!("{}.tzf", pack.name)).exists();
                 let mark = if installed { "[installed]" } else { "           " };
-                println!("  {mark}  {pack:<20}  {desc}");
+                println!("  {mark}  {:<20}  {}", pack.name, pack.desc);
             }
             println!("\nInstall a pack:  tinyasr-dictate models install <pack>");
             println!("Remove a pack:   tinyasr-dictate models remove <pack>");
@@ -481,25 +794,25 @@ fn run_models_cli(args: &[String]) -> Result<(), String> {
             if args.len() < 2 {
                 return Err("usage: tinyasr-dictate models install <pack> [pack2 ...]".to_string());
             }
-            // Ensure core support files exist first
-            for core in ["silero_vad.onnx", "tinylid.bin", "tinypar.tpar"] {
-                if !dir.join(core).exists() {
-                    download_and_gunzip(core, &dir)?;
+            // Ensure core support files exist first (pinned + SHA-256 verified)
+            for &core in OFFICIAL_CORE_FILES {
+                if !dir.join(core.filename).exists() {
+                    download_and_gunzip(core.filename, core.gz_size, core.gz_sha256, &dir)?;
                 }
             }
-            for pack in &args[1..] {
-                let p = pack.trim();
-                if !is_valid_pack(p) {
+            for pack_arg in &args[1..] {
+                let p = pack_arg.trim();
+                let Some(pack) = find_official_pack(p) else {
                     return Err(format!(
                         "unknown pack '{p}'. Run `tinyasr-dictate models list` to see official packs."
                     ));
-                }
-                let filename = format!("{p}.tzf");
+                };
+                let filename = format!("{}.tzf", pack.name);
                 if dir.join(&filename).exists() {
                     println!("Already installed: {p}");
                 } else {
-                    download_and_gunzip(&filename, &dir)?;
-                    println!("Installed: {p}");
+                    download_and_gunzip(&filename, pack.gz_size, pack.gz_sha256, &dir)?;
+                    println!("Installed and verified: {p}");
                 }
             }
             println!("Restarting daemon if running...");
@@ -893,6 +1206,108 @@ fn read_history_json(limit: usize) -> String {
     }
     out.push(']');
     out
+}
+
+fn extract_json_string_field(json_line: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\":\"");
+    let start = json_line.find(&needle)? + needle.len();
+    let bytes = json_line.as_bytes();
+    let mut i = start;
+    let mut out = String::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return Some(out);
+        }
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return None;
+            }
+            match bytes[i] {
+                b'"' => {
+                    out.push('"');
+                    i += 1;
+                }
+                b'\\' => {
+                    out.push('\\');
+                    i += 1;
+                }
+                b'/' => {
+                    out.push('/');
+                    i += 1;
+                }
+                b'b' => {
+                    out.push('\x08');
+                    i += 1;
+                }
+                b'f' => {
+                    out.push('\x0c');
+                    i += 1;
+                }
+                b'n' => {
+                    out.push('\n');
+                    i += 1;
+                }
+                b'r' => {
+                    out.push('\r');
+                    i += 1;
+                }
+                b't' => {
+                    out.push('\t');
+                    i += 1;
+                }
+                b'u' => {
+                    if i + 5 > bytes.len() {
+                        return None;
+                    }
+                    let hex = std::str::from_utf8(&bytes[i + 1..i + 5]).ok()?;
+                    let code = u16::from_str_radix(hex, 16).ok()?;
+                    i += 5;
+                    if (0xD800..=0xDBFF).contains(&code)
+                        && i + 6 <= bytes.len()
+                        && bytes[i] == b'\\'
+                        && bytes[i + 1] == b'u'
+                    {
+                        let hex2 = std::str::from_utf8(&bytes[i + 2..i + 6]).ok()?;
+                        let low = u16::from_str_radix(hex2, 16).ok()?;
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            let cp = 0x10000
+                                + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            if let Some(ch) = char::from_u32(cp) {
+                                out.push(ch);
+                            }
+                            i += 6;
+                            continue;
+                        }
+                    }
+                    if let Some(ch) = char::from_u32(code as u32) {
+                        out.push(ch);
+                    }
+                }
+                _ => {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+        } else {
+            let ch = json_line[i..].chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    None
+}
+
+fn read_history_entry_text(index: usize) -> Option<String> {
+    let all = fs::read_to_string(history_path()).ok()?;
+    let line = all
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .rev()
+        .nth(index)?;
+    extract_json_string_field(line, "text")
 }
 
 // ---------- Media Ducking & Mic Discovery via pactl (locale-safe LC_ALL=C) ----------
@@ -2168,6 +2583,17 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 _ => "ERR usage: replace <list|add|remove>\n".to_string(),
             }
         }
+        "copy-last" => {
+            let text = engine_arc.lock().unwrap().last_text.clone();
+            if text.is_empty() {
+                "ERR no recent dictation\n".to_string()
+            } else {
+                match wl_copy_text(&text) {
+                    Ok(()) => "OK copied\n".to_string(),
+                    Err(e) => format!("ERR {e}\n"),
+                }
+            }
+        }
         "history" => {
             let sub = parts.get(1).copied().unwrap_or("list");
             match sub {
@@ -2179,12 +2605,24 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                         .min(60);
                     format!("{}\n", read_history_json(limit))
                 }
+                "copy" => {
+                    let Some(idx) = parts.get(2).and_then(|s| s.parse::<usize>().ok()) else {
+                        return "ERR usage: history copy <index>\n".to_string();
+                    };
+                    match read_history_entry_text(idx) {
+                        Some(text) if !text.is_empty() => match wl_copy_text(&text) {
+                            Ok(()) => "OK copied\n".to_string(),
+                            Err(e) => format!("ERR {e}\n"),
+                        },
+                        _ => "ERR history entry not found\n".to_string(),
+                    }
+                }
                 "clear" => {
                     let _ = fs::remove_file(history_path());
                     engine_arc.lock().unwrap().broadcast_state();
                     "OK cleared\n".to_string()
                 }
-                _ => "ERR usage: history <list [N]|clear>\n".to_string(),
+                _ => "ERR usage: history <list [N]|copy <index>|clear>\n".to_string(),
             }
         }
         "transcribe" => {
@@ -2300,6 +2738,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     }
     let listener = UnixListener::bind(&sock)
         .map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
+    let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
     eprintln!("[tinyasr-dictate] Listening on {}", sock.display());
 
     for stream in listener.incoming() {
@@ -2384,8 +2823,9 @@ Commands:
   mics                                       List available PipeWire microphones (JSON)
   vocab <list|add|remove> [phrase]           Manage hotword vocabulary
   replace <list|add|remove> [...]            Manage find-and-replace rules (from => to)
-  history <list [N]|clear>                   View or clear dictation history (JSON)
-  copy <text...>                             Copy text directly to Wayland clipboard (preserves newlines)
+  history <list [N]|copy <idx>|clear>        View, copy, or clear dictation history
+  copy-last                                  Copy last dictation to clipboard via daemon (no transcript in argv)
+  copy                                       Copy text from stdin to Wayland clipboard (never passes text in argv)
   transcribe <audio_file> [lang]             Transcribe an audio file via daemon
   state-json | status                        Show daemon state"
     );
@@ -2423,9 +2863,19 @@ fn main() {
     }
 
     if cmd == "copy" {
-        let txt = args[1..].join(" ");
+        let mut buf = Vec::new();
+        let mut stdin = std::io::stdin().take(MAX_STDIN_COPY_BYTES + 1);
+        if let Err(e) = stdin.read_to_end(&mut buf) {
+            eprintln!("error: cannot read stdin: {e}");
+            std::process::exit(1);
+        }
+        if buf.len() as u64 > MAX_STDIN_COPY_BYTES {
+            eprintln!("error: clipboard input exceeds {} bytes", MAX_STDIN_COPY_BYTES);
+            std::process::exit(1);
+        }
+        let txt = String::from_utf8_lossy(&buf);
         if txt.is_empty() {
-            eprintln!("error: empty text");
+            eprintln!("error: empty stdin (pipe text to `tinyasr-dictate copy` or use `copy-last` / `history copy <idx>`)");
             std::process::exit(1);
         }
         if let Err(e) = wl_copy_text(&txt) {
@@ -2512,5 +2962,66 @@ mod tests {
             Word { text: "Next".into(), start: 1.1, end: 1.4, join: false },
         ];
         assert_eq!(join_words(&ws), "Hello, world!\n\nNext");
+    }
+
+    #[test]
+    fn sha256_matches_nist_test_vectors() {
+        let h_empty = Sha256::new().finalize_hex();
+        assert_eq!(
+            h_empty,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let mut h_multi = Sha256::new();
+        h_multi.update(b"abcdbcdecdefdefgefghfghighijhijk");
+        h_multi.update(b"ijkljklmklmnlmnomnopnopq");
+        assert_eq!(
+            h_multi.finalize_hex(),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn pinned_assets_have_valid_sha256_and_bounds() {
+        assert_eq!(HF_MODELS_COMMIT.len(), 40);
+        assert!(HF_MODELS_COMMIT.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(HF_MODELS_BASE.contains(HF_MODELS_COMMIT));
+        assert!(!HF_MODELS_BASE.contains("/main/"));
+        for c in OFFICIAL_CORE_FILES {
+            assert_eq!(c.gz_sha256.len(), 64);
+            assert!(c.gz_sha256.chars().all(|x| x.is_ascii_hexdigit()));
+            assert!(c.gz_size > 0 && c.gz_size <= MAX_COMPRESSED_BYTES);
+        }
+        for p in OFFICIAL_PACKS {
+            assert_eq!(p.gz_sha256.len(), 64);
+            assert!(p.gz_sha256.chars().all(|x| x.is_ascii_hexdigit()));
+            assert!(p.gz_size > 0 && p.gz_size <= MAX_COMPRESSED_BYTES);
+        }
+    }
+
+    #[test]
+    fn copy_bounded_stream_rejects_oversized_decompression() {
+        let data = vec![0x42u8; 1024];
+        let mut src = &data[..];
+        let mut dst = Vec::new();
+        assert_eq!(copy_bounded_stream(&mut src, &mut dst, 1024).unwrap(), 1024);
+
+        let mut src2 = &data[..];
+        let mut dst2 = Vec::new();
+        assert!(copy_bounded_stream(&mut src2, &mut dst2, 512).is_err());
+    }
+
+    #[test]
+    fn extract_json_string_field_handles_escapes_and_unicode() {
+        let line = r#"{"ts":123,"lang":"ar","text":"Line 1\n\"أهلاً\" \\ \u0041"}"#;
+        assert_eq!(
+            extract_json_string_field(line, "text").as_deref(),
+            Some("Line 1\n\"أهلاً\" \\ A")
+        );
     }
 }
