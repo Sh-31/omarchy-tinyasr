@@ -368,13 +368,14 @@ Item {
     command: ["tinyasr-dictate", "langs"]
     running: false
     stdout: SplitParser {
-      onRead: data => { langsProc.buf += data }
+      onRead: data => { if (langsProc.buf.length < 262144) langsProc.buf += data }
     }
     onExited: {
       try {
         var parsed = JSON.parse(langsProc.buf.trim())
         if (Array.isArray(parsed) && parsed.length > 0) svc.langChoices = parsed
       } catch (e) {}
+      langsProc.buf = ""
     }
   }
 
@@ -384,13 +385,14 @@ Item {
     command: ["tinyasr-dictate", "mics"]
     running: false
     stdout: SplitParser {
-      onRead: data => { micProc.buf += data }
+      onRead: data => { if (micProc.buf.length < 262144) micProc.buf += data }
     }
     onExited: {
       try {
         var parsed = JSON.parse(micProc.buf.trim())
         if (Array.isArray(parsed) && parsed.length > 0) svc.micList = parsed
       } catch (e) {}
+      micProc.buf = ""
     }
   }
 
@@ -400,13 +402,14 @@ Item {
     command: ["tinyasr-dictate", "history", "list", "20"]
     running: false
     stdout: SplitParser {
-      onRead: data => { histProc.buf += data }
+      onRead: data => { if (histProc.buf.length < 262144) histProc.buf += data }
     }
     onExited: {
       try {
         var parsed = JSON.parse(histProc.buf.trim())
         if (Array.isArray(parsed)) svc.historyList = parsed
       } catch (e) {}
+      histProc.buf = ""
     }
   }
 
@@ -416,13 +419,14 @@ Item {
     command: ["tinyasr-dictate", "vocab", "list"]
     running: false
     stdout: SplitParser {
-      onRead: data => { vocabProc.buf += data }
+      onRead: data => { if (vocabProc.buf.length < 262144) vocabProc.buf += data }
     }
     onExited: {
       try {
         var parsed = JSON.parse(vocabProc.buf.trim())
         if (Array.isArray(parsed)) svc.vocabList = parsed
       } catch (e) {}
+      vocabProc.buf = ""
     }
   }
 }

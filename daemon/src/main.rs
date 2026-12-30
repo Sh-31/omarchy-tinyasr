@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::env;
 use std::f32::consts::PI;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,10 +19,16 @@ use tinyasr::{Event, Models, Options, Session, Transcription, Word};
 const HF_MODELS_COMMIT: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
 const HF_MODELS_BASE: &str = "https://huggingface.co/TelegramMessenger/TinyASR/resolve/0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239/models/";
 
-// Hard safety caps against oversized transfers and decompression bombs.
+// Hard safety caps against oversized transfers, decompression bombs, and memory exhaustion.
 const MAX_COMPRESSED_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB max download (largest pack is ~40 MiB)
 const MAX_DECOMPRESSED_BYTES: u64 = 96 * 1024 * 1024; // 96 MiB max unpacked output
 const MAX_STDIN_COPY_BYTES: u64 = 1024 * 1024; // 1 MiB max clipboard stdin payload
+const MAX_AUDIO_PCM_BYTES: u64 = 128 * 1024 * 1024; // 128 MiB max ffmpeg PCM decode (~35 min @ 16kHz f32)
+const MAX_RECORDING_SAMPLES: usize = 16000 * 60 * 10; // 10 min max single live dictation (~38 MiB)
+const MAX_IPC_LINE_BYTES: u64 = 16 * 1024; // 16 KiB max single IPC request line
+const MAX_VOCAB_ENTRIES: usize = 200;
+const MAX_REPLACE_ENTRIES: usize = 200;
+const MAX_PHRASE_CHARS: usize = 128;
 
 #[derive(Clone, Copy)]
 struct PinnedAsset {
@@ -225,10 +231,76 @@ fn command_in_path(name: &str) -> bool {
     false
 }
 
+fn ensure_private_dir(path: &Path) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink directory {}", path.display()));
+        }
+    }
+    DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    Ok(())
+}
+
+fn write_private_file_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        ensure_private_dir(parent)?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to overwrite symlink {}", path.display()));
+        }
+    }
+    let tmp_name = format!(
+        ".{}.{}.{}.tmp",
+        path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let tmp_path = path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    let mut f = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp_path)
+        .map_err(|e| format!("cannot create temp file {}: {e}", tmp_path.display()))?;
+    if let Err(e) = f.write_all(bytes).and_then(|_| f.flush()) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(format!("cannot write {}: {e}", tmp_path.display()));
+    }
+    drop(f);
+    fs::rename(&tmp_path, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_path);
+        format!("cannot replace {}: {e}", path.display())
+    })
+}
+
 fn runtime_dir() -> PathBuf {
-    env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+    if let Ok(dir) = env::var("XDG_RUNTIME_DIR") {
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir);
+        }
+    }
+    if let Ok(home) = env::var("HOME") {
+        if !home.trim().is_empty() {
+            let d = PathBuf::from(home).join(".cache/tinyasr-dictate-run");
+            let _ = ensure_private_dir(&d);
+            return d;
+        }
+    }
+    let d = env::temp_dir().join(format!("tinyasr-dictate-run-{}", std::process::id()));
+    let _ = ensure_private_dir(&d);
+    d
 }
 
 fn socket_path() -> PathBuf {
@@ -237,22 +309,42 @@ fn socket_path() -> PathBuf {
 
 fn config_dir() -> PathBuf {
     if let Ok(dir) = env::var("XDG_CONFIG_HOME") {
-        PathBuf::from(dir).join("tinyasr-dictate")
-    } else if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join(".config/tinyasr-dictate")
-    } else {
-        PathBuf::from("/tmp/tinyasr-dictate")
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("tinyasr-dictate");
+        }
     }
+    if let Ok(home) = env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".config/tinyasr-dictate");
+        }
+    }
+    runtime_dir().join("config")
 }
 
 fn data_dir() -> PathBuf {
     if let Ok(dir) = env::var("XDG_DATA_HOME") {
-        PathBuf::from(dir).join("tinyasr-dictate")
-    } else if let Ok(home) = env::var("HOME") {
-        PathBuf::from(home).join(".local/share/tinyasr-dictate")
-    } else {
-        PathBuf::from("/tmp/tinyasr-dictate-data")
+        if !dir.trim().is_empty() {
+            return PathBuf::from(dir).join("tinyasr-dictate");
+        }
     }
+    if let Ok(home) = env::var("HOME") {
+        if !home.trim().is_empty() {
+            return PathBuf::from(home).join(".local/share/tinyasr-dictate");
+        }
+    }
+    runtime_dir().join("data")
+}
+
+fn is_valid_mic_name(name: &str) -> bool {
+    if name == "@DEFAULT_SOURCE@" {
+        return true;
+    }
+    !name.is_empty()
+        && name.len() <= 256
+        && !name.starts_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'\'' && b != b'"' && b != b'\\' && b != b';')
 }
 
 fn default_models_dir() -> PathBuf {
@@ -634,9 +726,35 @@ impl Sha256 {
     }
 }
 
-fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<(u64, String), String> {
-    let mut f = fs::File::open(path)
-        .map_err(|e| format!("cannot open {} for verification: {e}", path.display()))?;
+#[cfg(any(target_arch = "x86_64", target_arch = "x86", target_arch = "riscv64"))]
+const LINUX_O_NOFOLLOW: i32 = 0o400000;
+#[cfg(any(target_arch = "aarch64", target_arch = "arm"))]
+const LINUX_O_NOFOLLOW: i32 = 0o100000;
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "arm"
+)))]
+const LINUX_O_NOFOLLOW: i32 = 0;
+
+/// Open a `.gz` file ONCE (atomically refusing symlinks via O_NOFOLLOW), read bounded up to
+/// `max_bytes`, and return its exact bytes alongside its SHA-256 digest so verification and
+/// decompression operate on the exact same bytes with zero TOCTOU race window.
+fn read_file_bounded_and_sha256(path: &Path, max_bytes: u64) -> Result<(Vec<u8>, String), String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(LINUX_O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("cannot open {} for verification (symlinks refused): {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("cannot stat {} for verification: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("model artifact {} is not a regular file", path.display()));
+    }
+    let mut out = Vec::with_capacity((meta.len().min(max_bytes)) as usize);
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 65536];
     let mut total: u64 = 0;
@@ -650,14 +768,61 @@ fn sha256_file_bounded(path: &Path, max_bytes: u64) -> Result<(u64, String), Str
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             return Err(format!(
-                "downloaded file {} exceeded hard cap of {} bytes",
-                path.display(),
-                max_bytes
+                "file {} exceeded hard cap of {max_bytes} bytes",
+                path.display()
             ));
         }
         hasher.update(&buf[..n]);
+        out.extend_from_slice(&buf[..n]);
     }
-    Ok((total, hasher.finalize_hex()))
+    Ok((out, hasher.finalize_hex()))
+}
+
+/// Read an already-verified in-memory `.gz` buffer and decompress it via `gzip -dc` over stdin/stdout
+/// with a hard decompressed output cap (`max_out_bytes`). Never re-opens any file by path.
+fn gunzip_verified_bytes(gz_bytes: &[u8], max_out_bytes: u64) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("gzip spawn failed: {e}"))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| "failed to capture gzip stdin".to_string())?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture gzip stdout".to_string())?;
+
+    let mut out = Vec::new();
+    let copy_res: Result<u64, String> = thread::scope(|s| {
+        let writer = s.spawn(move || {
+            let _ = stdin.write_all(gz_bytes);
+            let _ = stdin.flush();
+            drop(stdin);
+        });
+        let res = copy_bounded_stream(&mut stdout, &mut out, max_out_bytes);
+        if res.is_err() {
+            let _ = child.kill();
+        }
+        let _ = writer.join();
+        res
+    });
+
+    if let Err(e) = copy_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e);
+    }
+    let dec = child.wait().map_err(|e| format!("gzip wait failed: {e}"))?;
+    if !dec.success() {
+        return Err(format!("gzip exited with {dec}"));
+    }
+    Ok(out)
 }
 
 fn copy_bounded_stream<R: Read, W: Write>(
@@ -670,23 +835,23 @@ fn copy_bounded_stream<R: Read, W: Write>(
     loop {
         let n = reader
             .read(&mut buf)
-            .map_err(|e| format!("decompression read error: {e}"))?;
+            .map_err(|e| format!("stream read error: {e}"))?;
         if n == 0 {
             break;
         }
         total = total.saturating_add(n as u64);
         if total > max_bytes {
             return Err(format!(
-                "decompressed output exceeded hard cap of {max_bytes} bytes"
+                "stream output exceeded hard cap of {max_bytes} bytes"
             ));
         }
         writer
             .write_all(&buf[..n])
-            .map_err(|e| format!("decompression write error: {e}"))?;
+            .map_err(|e| format!("stream write error: {e}"))?;
     }
     writer
         .flush()
-        .map_err(|e| format!("decompression flush error: {e}"))?;
+        .map_err(|e| format!("stream flush error: {e}"))?;
     Ok(total)
 }
 
@@ -702,15 +867,21 @@ fn is_valid_pack(name: &str) -> bool {
     find_official_pack(name).is_some()
 }
 
-/// Independently verify an on-disk `.gz` model artifact against its pinned size and SHA-256 digest.
-fn verify_pinned_gz(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
+/// Read an on-disk `.gz` artifact ONCE and verify its exact size and SHA-256 digest, returning
+/// the verified compressed bytes.
+fn read_verified_gz_bytes(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<Vec<u8>, String> {
     if expected_size > MAX_COMPRESSED_BYTES {
         return Err(format!(
             "asset {} exceeds max compressed cap",
             path.display()
         ));
     }
-    let (actual_size, actual_sha) = sha256_file_bounded(path, MAX_COMPRESSED_BYTES)?;
+    let (gz_bytes, actual_sha) = read_file_bounded_and_sha256(path, MAX_COMPRESSED_BYTES)?;
+    let actual_size = gz_bytes.len() as u64;
     if actual_size != expected_size {
         return Err(format!(
             "size mismatch for {}: expected {expected_size} bytes, got {actual_size}",
@@ -723,47 +894,28 @@ fn verify_pinned_gz(path: &Path, expected_size: u64, expected_sha256: &str) -> R
             path.display()
         ));
     }
-    Ok(())
+    Ok(gz_bytes)
 }
 
-/// Verify an on-disk `.gz` artifact's SHA-256 and decompress it in memory with a hard output cap.
+/// Independently verify an on-disk `.gz` model artifact against its pinned size and SHA-256 digest.
+fn verify_pinned_gz(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
+    read_verified_gz_bytes(path, expected_size, expected_sha256).map(|_| ())
+}
+
+/// Open, SHA-256-verify, and decompress a `.gz` artifact from the EXACT same single bounded read
+/// (zero TOCTOU window — `gzip` receives verified bytes over stdin, never re-opens a path).
 fn load_verified_gz_bytes(
     path: &Path,
     expected_size: u64,
     expected_sha256: &str,
 ) -> Result<Vec<u8>, String> {
-    verify_pinned_gz(path, expected_size, expected_sha256)?;
-    let mut child = Command::new("gzip")
-        .arg("-dc")
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("gzip failed for {}: {e}", path.display()))?;
-    let mut out = Vec::new();
-    let copy_res = match child.stdout.take() {
-        Some(mut stdout) => copy_bounded_stream(&mut stdout, &mut out, MAX_DECOMPRESSED_BYTES),
-        None => Err("failed to capture gzip stdout".to_string()),
-    };
-    if let Err(e) = copy_res {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("failed to decompress {}: {e}", path.display()));
-    }
-    let dec = child
-        .wait()
-        .map_err(|e| format!("gzip wait failed for {}: {e}", path.display()))?;
-    if !dec.success() {
-        return Err(format!(
-            "failed to decompress {} (gzip exit {dec})",
-            path.display()
-        ));
-    }
-    Ok(out)
+    let gz_bytes = read_verified_gz_bytes(path, expected_size, expected_sha256)?;
+    gunzip_verified_bytes(&gz_bytes, MAX_DECOMPRESSED_BYTES)
+        .map_err(|e| format!("failed to decompress {}: {e}", path.display()))
 }
 
-/// Download a pinned `.gz` model artifact from HF_MODELS_COMMIT, verify its exact size & SHA-256,
-/// validate bounded decompression, and atomically move it into place as `<filename>.gz`.
+/// Download a pinned `.gz` model artifact from HF_MODELS_COMMIT, read once into memory to verify
+/// exact size & SHA-256 and bounded decompression, then atomically write the verified bytes to `<filename>.gz`.
 fn download_verified_gz(
     filename: &str,
     gz_size: u64,
@@ -773,13 +925,27 @@ fn download_verified_gz(
     if gz_size > MAX_COMPRESSED_BYTES {
         return Err(format!("asset {filename} exceeds max compressed cap"));
     }
-    fs::create_dir_all(dest_dir)
-        .map_err(|e| format!("cannot create {}: {e}", dest_dir.display()))?;
+    ensure_private_dir(dest_dir)?;
     let gz_name = format!("{filename}.gz");
     let url = format!("{HF_MODELS_BASE}{gz_name}");
-    let gz_tmp = dest_dir.join(format!("{gz_name}.part"));
+    let unique_tmp = dest_dir.join(format!(
+        ".{gz_name}.{}.{}.dl",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
     let gz_dest = dest_dir.join(&gz_name);
-    let _ = fs::remove_file(&gz_tmp);
+    // Pre-create exclusive 0600 file so curl cannot follow a pre-existing symlink.
+    drop(
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&unique_tmp)
+            .map_err(|e| format!("cannot create download temp {}: {e}", unique_tmp.display()))?,
+    );
 
     let max_filesize_arg = gz_size.min(MAX_COMPRESSED_BYTES).to_string();
     eprintln!(
@@ -803,62 +969,37 @@ fn download_verified_gz(
             "--progress-bar",
             "-o",
         ])
-        .arg(&gz_tmp)
+        .arg(&unique_tmp)
+        .arg("--")
         .arg(&url)
         .status()
-        .map_err(|e| format!("curl failed: {e}"))?;
+        .map_err(|e| {
+            let _ = fs::remove_file(&unique_tmp);
+            format!("curl failed: {e}")
+        })?;
     if !status.success() {
-        let _ = fs::remove_file(&gz_tmp);
+        let _ = fs::remove_file(&unique_tmp);
         return Err(format!("failed to download {gz_name} (curl exit {status})"));
     }
 
-    // Independently verify exact compressed size and SHA-256 digest before accepting the artifact.
-    if let Err(e) = verify_pinned_gz(&gz_tmp, gz_size, gz_sha256) {
-        let _ = fs::remove_file(&gz_tmp);
-        return Err(e);
-    }
-
-    // Verify bounded decompression succeeds within MAX_DECOMPRESSED_BYTES before replacing destination.
-    let mut child = Command::new("gzip")
-        .arg("-dc")
-        .arg(&gz_tmp)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| {
-            let _ = fs::remove_file(&gz_tmp);
-            format!("gzip failed: {e}")
-        })?;
-    let mut sink = std::io::sink();
-    let copy_res = match child.stdout.take() {
-        Some(mut stdout) => copy_bounded_stream(&mut stdout, &mut sink, MAX_DECOMPRESSED_BYTES),
-        None => Err("failed to capture gzip stdout".to_string()),
+    // Read once, verify exact size & SHA-256, then remove download temp immediately.
+    let gz_bytes = match read_verified_gz_bytes(&unique_tmp, gz_size, gz_sha256) {
+        Ok(b) => {
+            let _ = fs::remove_file(&unique_tmp);
+            b
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&unique_tmp);
+            return Err(e);
+        }
     };
-    if let Err(e) = copy_res {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_file(&gz_tmp);
-        return Err(format!("failed to validate gzip stream {gz_name}: {e}"));
-    }
-    let dec = child.wait().map_err(|e| {
-        let _ = fs::remove_file(&gz_tmp);
-        format!("gzip wait failed: {e}")
-    })?;
-    if !dec.success() {
-        let _ = fs::remove_file(&gz_tmp);
-        return Err(format!(
-            "failed to validate gzip stream {gz_name} (gzip exit {dec})"
-        ));
-    }
 
-    fs::rename(&gz_tmp, &gz_dest).map_err(|e| {
-        let _ = fs::remove_file(&gz_tmp);
-        format!(
-            "cannot move {} -> {}: {e}",
-            gz_tmp.display(),
-            gz_dest.display()
-        )
-    })?;
+    // Validate bounded decompression of the EXACT verified in-memory bytes before persisting.
+    gunzip_verified_bytes(&gz_bytes, MAX_DECOMPRESSED_BYTES)
+        .map_err(|e| format!("failed to validate gzip stream {gz_name}: {e}"))?;
+
+    // Atomically write the verified in-memory bytes to the destination (zero TOCTOU).
+    write_private_file_atomic(&gz_dest, &gz_bytes)?;
     Ok(gz_dest)
 }
 
@@ -1117,7 +1258,7 @@ fn write_wav_16k(path: &Path, samples: &[f32]) {
         let v = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
         buf.extend_from_slice(&v.to_le_bytes());
     }
-    let _ = fs::write(path, buf);
+    let _ = write_private_file_atomic(path, &buf);
 }
 
 fn synth_chime(notes: &[(f32, f32, f32)]) -> Vec<f32> {
@@ -1139,7 +1280,7 @@ fn synth_chime(notes: &[(f32, f32, f32)]) -> Vec<f32> {
 
 fn ensure_sounds() -> SoundFiles {
     let dir = runtime_dir().join("tinyasr-sounds");
-    let _ = fs::create_dir_all(&dir);
+    let _ = ensure_private_dir(&dir);
     let start = dir.join("start.wav");
     let stop = dir.join("stop.wav");
     let cancel = dir.join("cancel.wav");
@@ -1156,7 +1297,7 @@ fn play_sound(path: &Path, enabled: bool) {
         return;
     }
     let mut cmd = Command::new("paplay");
-    cmd.arg(path);
+    cmd.arg("--").arg(path);
     spawn_and_reap(cmd);
 }
 
@@ -1267,7 +1408,7 @@ impl ConfigState {
                                 s.history_enabled = b;
                             }
                         }
-                        "mic" if !v.is_empty() => s.mic = v.to_string(),
+                        "mic" if is_valid_mic_name(v) => s.mic = v.to_string(),
                         _ => {}
                     }
                 }
@@ -1277,8 +1418,6 @@ impl ConfigState {
     }
 
     fn save(&self) {
-        let dir = config_dir();
-        let _ = fs::create_dir_all(&dir);
         let body = format!(
             "lang={}\nar_dialect={}\nbeam={}\nindicator={}\nglow_color={}\nlive_preview={}\nsounds={}\nduck={}\nauto_paste={}\nrestore_clipboard={}\nhistory_enabled={}\nmic={}\n",
             self.lang,
@@ -1294,7 +1433,7 @@ impl ConfigState {
             self.history_enabled,
             self.mic
         );
-        let _ = fs::write(Self::path(), body);
+        let _ = write_private_file_atomic(&Self::path(), body.as_bytes());
     }
 
     fn preferred_variants(&self) -> HashMap<String, String> {
@@ -1319,9 +1458,8 @@ fn load_hotwords() -> Vec<String> {
 }
 
 fn save_hotwords(words: &[String]) {
-    let _ = fs::create_dir_all(config_dir());
     let content = words.join("\n") + if words.is_empty() { "" } else { "\n" };
-    let _ = fs::write(hotwords_path(), content);
+    let _ = write_private_file_atomic(&hotwords_path(), content.as_bytes());
 }
 
 fn load_replacements() -> Vec<(String, String)> {
@@ -1345,7 +1483,6 @@ fn load_replacements() -> Vec<(String, String)> {
 }
 
 fn save_replacements(rules: &[(String, String)]) {
-    let _ = fs::create_dir_all(config_dir());
     let mut content = String::new();
     for (f, t) in rules {
         content.push_str(f);
@@ -1353,7 +1490,7 @@ fn save_replacements(rules: &[(String, String)]) {
         content.push_str(t);
         content.push('\n');
     }
-    let _ = fs::write(replacements_path(), content);
+    let _ = write_private_file_atomic(&replacements_path(), content.as_bytes());
 }
 
 fn apply_replacements_with(text: &str, rules: &[(String, String)]) -> String {
@@ -1401,7 +1538,7 @@ fn apply_replacements_with(text: &str, rules: &[(String, String)]) -> String {
 }
 
 fn append_history(lang: &str, dur_s: f32, ms: u128, text: &str) {
-    let _ = fs::create_dir_all(data_dir());
+    let _ = ensure_private_dir(&data_dir());
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1414,20 +1551,18 @@ fn append_history(lang: &str, dur_s: f32, ms: u128, text: &str) {
         ms,
         json_escape(text)
     );
-    if let Ok(mut f) = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(history_path())
-    {
-        let _ = f.write_all(line.as_bytes());
+    let hpath = history_path();
+    let mut lines: Vec<String> = fs::read_to_string(&hpath)
+        .ok()
+        .map(|all| all.lines().map(String::from).collect())
+        .unwrap_or_default();
+    lines.push(line.trim_end_matches('\n').to_string());
+    if lines.len() > 60 {
+        let drop_n = lines.len() - 60;
+        lines.drain(..drop_n);
     }
-    if let Ok(all) = fs::read_to_string(history_path()) {
-        let lines: Vec<&str> = all.lines().collect();
-        if lines.len() > 60 {
-            let kept = lines[lines.len() - 60..].join("\n") + "\n";
-            let _ = fs::write(history_path(), kept);
-        }
-    }
+    let content = lines.join("\n") + "\n";
+    let _ = write_private_file_atomic(&hpath, content.as_bytes());
 }
 
 fn read_history_json(limit: usize) -> String {
@@ -1648,22 +1783,54 @@ fn source_exists(name: &str) -> bool {
 }
 
 fn list_mics_json() -> String {
-    if let Ok(out) = Command::new("sh")
+    let mut items = vec![r#"{"name":"@DEFAULT_SOURCE@","label":"System Default"}"#.to_string()];
+    let Ok(out) = Command::new("pactl")
         .env("LC_ALL", "C")
-        .args([
-            "-c",
-            r#"pactl -f json list sources 2>/dev/null | jq -c '[{"name":"@DEFAULT_SOURCE@","label":"System Default"}] + [.[] | select((.name | endswith(".monitor")) | not) | {name: .name, label: (.description // .name)}]' 2>/dev/null"#,
-        ])
+        .args(["list", "sources"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
-    {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if s.starts_with('[') && s.ends_with(']') {
-                return s;
+    else {
+        return format!("[{}]", items.join(","));
+    };
+    if !out.status.success() {
+        return format!("[{}]", items.join(","));
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut cur_name: Option<String> = None;
+    let mut cur_desc: Option<String> = None;
+
+    let flush = |name: &mut Option<String>, desc: &mut Option<String>, out_vec: &mut Vec<String>| {
+        if let Some(n) = name.take() {
+            let d = desc.take().unwrap_or_else(|| n.clone());
+            if !n.ends_with(".monitor") && is_valid_mic_name(&n) {
+                out_vec.push(format!(
+                    "{{\"name\":\"{}\",\"label\":\"{}\"}}",
+                    json_escape(&n),
+                    json_escape(&d)
+                ));
+            }
+        } else {
+            *desc = None;
+        }
+    };
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Source #") {
+            flush(&mut cur_name, &mut cur_desc, &mut items);
+        } else if let Some(rest) = trimmed.strip_prefix("Name:") {
+            if cur_name.is_none() {
+                cur_name = Some(rest.trim().to_string());
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Description:") {
+            if cur_desc.is_none() {
+                cur_desc = Some(rest.trim().to_string());
             }
         }
     }
-    r#"[{"name":"@DEFAULT_SOURCE@","label":"System Default"}]"#.to_string()
+    flush(&mut cur_name, &mut cur_desc, &mut items);
+    format!("[{}]", items.join(","))
 }
 
 // ---------- Non-Blocking Event Broadcaster ----------
@@ -1690,6 +1857,9 @@ impl Broadcaster {
             while let Ok(msg) = rx.recv() {
                 match msg {
                     BroadcastMsg::Add(mut stream, initial) => {
+                        if clients.len() >= 32 {
+                            continue;
+                        }
                         let _ = stream.set_write_timeout(Some(Duration::from_millis(50)));
                         if stream.write_all(format!("{initial}\n").as_bytes()).is_ok() {
                             clients.push(stream);
@@ -1736,6 +1906,7 @@ fn notify(title: &str, body: &str, timeout_ms: u32) {
         &timeout_ms.to_string(),
         "-h",
         "string:x-canonical-private-synchronous:tinyasr-dictate",
+        "--",
         title,
         body,
     ]);
@@ -1773,30 +1944,40 @@ fn wl_copy_text(text: &str) -> Result<(), String> {
     wl_copy_bytes(None, text.as_bytes())
 }
 
-fn read_clipboard_text() -> Option<String> {
-    let out = Command::new("wl-paste")
-        .args(["--no-newline", "--type", "text/plain;charset=utf-8"])
+fn run_command_stdout_bounded(mut cmd: Command, max_bytes: u64) -> Option<Vec<u8>> {
+    let mut child = cmd
         .stdin(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output()
+        .spawn()
         .ok()?;
-    if !out.status.success() || out.stdout.len() > 256 * 1024 {
+    let mut stdout = child.stdout.take()?;
+    let mut out = Vec::new();
+    let res = copy_bounded_stream(&mut stdout, &mut out, max_bytes);
+    if res.is_err() {
+        let _ = child.kill();
+        let _ = child.wait();
         return None;
     }
-    String::from_utf8(out.stdout).ok()
+    let status = child.wait().ok()?;
+    if !status.success() {
+        return None;
+    }
+    Some(out)
+}
+
+fn read_clipboard_text() -> Option<String> {
+    let mut cmd = Command::new("wl-paste");
+    cmd.args(["--no-newline", "--type", "text/plain;charset=utf-8"]);
+    let bytes = run_command_stdout_bounded(cmd, 256 * 1024)?;
+    String::from_utf8(bytes).ok()
 }
 
 fn snapshot_clipboard() -> Option<(String, Vec<u8>)> {
-    let types_out = Command::new("wl-paste")
-        .arg("--list-types")
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !types_out.status.success() {
-        return None;
-    }
-    let types_str = String::from_utf8_lossy(&types_out.stdout);
+    let mut types_cmd = Command::new("wl-paste");
+    types_cmd.arg("--list-types");
+    let types_bytes = run_command_stdout_bounded(types_cmd, 64 * 1024)?;
+    let types_str = String::from_utf8_lossy(&types_bytes);
     let types: Vec<&str> = types_str.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
 
     let chosen_mime = if types.contains(&"image/png") {
@@ -1809,20 +1990,16 @@ fn snapshot_clipboard() -> Option<(String, Vec<u8>)> {
         return None;
     };
 
-    let mut args = vec!["--type", chosen_mime];
+    let mut cmd = Command::new("wl-paste");
     if chosen_mime.starts_with("text/") {
-        args.insert(0, "--no-newline");
+        cmd.arg("--no-newline");
     }
-    let out = Command::new("wl-paste")
-        .args(&args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.is_empty() || out.stdout.len() > 4 * 1024 * 1024 {
+    cmd.args(["--type", chosen_mime]);
+    let bytes = run_command_stdout_bounded(cmd, 4 * 1024 * 1024)?;
+    if bytes.is_empty() {
         return None;
     }
-    Some((chosen_mime.to_string(), out.stdout))
+    Some((chosen_mime.to_string(), bytes))
 }
 
 fn copy_and_paste(text: &str, auto_paste: bool, restore_clipboard: bool) -> Result<(), String> {
@@ -1917,7 +2094,7 @@ impl Recording {
         lid: Option<Arc<tinyasr::lid::Model>>,
         broadcaster: Broadcaster,
     ) -> Result<Self, String> {
-        let effective_mic = if source_exists(&cfg.mic) {
+        let effective_mic = if is_valid_mic_name(&cfg.mic) && source_exists(&cfg.mic) {
             cfg.mic.clone()
         } else {
             notify("TinyASR Microphone", "Saved mic disconnected; using System Default", 2500);
@@ -1957,9 +2134,9 @@ impl Recording {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let started = Instant::now();
 
-        let (stream_tx, stream_rx): (Option<Sender<Vec<f32>>>, Option<Receiver<Vec<f32>>>) =
+        let (stream_tx, stream_rx): (Option<SyncSender<Vec<f32>>>, Option<Receiver<Vec<f32>>>) =
             if cfg.live_preview {
-                let (tx, rx) = mpsc::channel();
+                let (tx, rx) = mpsc::sync_channel(64);
                 (Some(tx), Some(rx))
             } else {
                 (None, None)
@@ -1992,12 +2169,16 @@ impl Recording {
 
                             {
                                 let mut guard = buf_clone.lock().unwrap();
-                                guard.extend_from_slice(&chunk_f32);
+                                if guard.len() < MAX_RECORDING_SAMPLES {
+                                    let room = MAX_RECORDING_SAMPLES - guard.len();
+                                    let take = room.min(chunk_f32.len());
+                                    guard.extend_from_slice(&chunk_f32[..take]);
+                                }
                             }
 
                             if let Some(ref tx) = stream_tx {
                                 if !stop_reader.load(Ordering::Relaxed) {
-                                    let _ = tx.send(chunk_f32.clone());
+                                    let _ = tx.try_send(chunk_f32.clone());
                                 }
                             }
 
@@ -2711,11 +2892,13 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     None => return "ERR boolean expected\n".to_string(),
                 },
                 "mic" => {
-                    eng.cfg.mic = if val.is_empty() {
-                        "@DEFAULT_SOURCE@".to_string()
+                    if val.is_empty() {
+                        eng.cfg.mic = "@DEFAULT_SOURCE@".to_string();
+                    } else if is_valid_mic_name(val) {
+                        eng.cfg.mic = val.to_string();
                     } else {
-                        val.to_string()
-                    };
+                        return "ERR invalid microphone identifier\n".to_string();
+                    }
                 }
                 "beam" => match val.parse::<usize>() {
                     Ok(b) if (1..=8).contains(&b) => eng.cfg.beam = b,
@@ -2759,6 +2942,12 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     let phrase = sanitize_single_line(raw);
                     if phrase.is_empty() {
                         return "ERR usage: vocab add <phrase>\n".to_string();
+                    }
+                    if phrase.chars().count() > MAX_PHRASE_CHARS {
+                        return format!("ERR hotword exceeds {MAX_PHRASE_CHARS} characters\n");
+                    }
+                    if eng.hotwords.len() >= MAX_VOCAB_ENTRIES {
+                        return format!("ERR vocabulary limit reached ({MAX_VOCAB_ENTRIES})\n");
                     }
                     if !eng.hotwords.iter().any(|w| w.eq_ignore_ascii_case(&phrase)) {
                         eng.hotwords.push(phrase.clone());
@@ -2809,6 +2998,14 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     let t = sanitize_single_line(t_raw);
                     if f.is_empty() {
                         return "ERR empty source phrase\n".to_string();
+                    }
+                    if f.chars().count() > MAX_PHRASE_CHARS || t.chars().count() > MAX_PHRASE_CHARS {
+                        return format!("ERR replacement exceeds {MAX_PHRASE_CHARS} characters\n");
+                    }
+                    if eng.replacements.len() >= MAX_REPLACE_ENTRIES
+                        && !eng.replacements.iter().any(|(ef, _)| ef.eq_ignore_ascii_case(&f))
+                    {
+                        return format!("ERR replacement limit reached ({MAX_REPLACE_ENTRIES})\n");
                     }
                     eng.replacements.retain(|(ef, _)| !ef.eq_ignore_ascii_case(&f));
                     eng.replacements.push((f.clone(), t.clone()));
@@ -2937,20 +3134,51 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
 }
 
 fn decode_audio_ffmpeg(path: &str) -> Result<Vec<f32>, String> {
-    let out = Command::new("ffmpeg")
-        .args([
-            "-v", "error", "-i", path, "-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1",
-        ])
-        .output()
-        .map_err(|e| format!("ffmpeg failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "ffmpeg error: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+    if path.is_empty() || path.starts_with('-') {
+        return Err("invalid audio file path".to_string());
     }
-    let mut pcm = Vec::with_capacity(out.stdout.len() / 4);
-    for chunk in out.stdout.chunks_exact(4) {
+    let canon = fs::canonicalize(path)
+        .map_err(|e| format!("cannot resolve audio file {path}: {e}"))?;
+    let meta = fs::metadata(&canon)
+        .map_err(|e| format!("cannot stat audio file {}: {e}", canon.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", canon.display()));
+    }
+    let mut child = Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+        ])
+        .arg(&canon)
+        .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("ffmpeg failed: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "ffmpeg stdout not captured".to_string())?;
+    let mut raw = Vec::new();
+    let res = copy_bounded_stream(&mut stdout, &mut raw, MAX_AUDIO_PCM_BYTES);
+    if let Err(e) = res {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("ffmpeg decode limit exceeded: {e}"));
+    }
+    let status = child
+        .wait()
+        .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
+    if !status.success() {
+        return Err(format!("ffmpeg failed with {status}"));
+    }
+    let mut pcm = Vec::with_capacity(raw.len() / 4);
+    for chunk in raw.chunks_exact(4) {
         pcm.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
     }
     Ok(pcm)
@@ -2978,7 +3206,10 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let engine = Arc::new(Mutex::new(Engine::load(&models_dir, threads)?));
 
     let sock = socket_path();
-    if sock.exists() {
+    if let Ok(meta) = fs::symlink_metadata(&sock) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink at socket path {}", sock.display()));
+        }
         let _ = fs::remove_file(&sock);
     }
     let listener = UnixListener::bind(&sock)
@@ -2986,14 +3217,28 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
     eprintln!("[tinyasr-dictate] Listening on {}", sock.display());
 
+    let active_workers = Arc::new(AtomicU64::new(0));
     for stream in listener.incoming() {
         let Ok(stream) = stream else { continue };
+        if active_workers.load(Ordering::Relaxed) >= 16 {
+            continue;
+        }
         let eng_clone = Arc::clone(&engine);
+        let workers_clone = Arc::clone(&active_workers);
+        workers_clone.fetch_add(1, Ordering::Relaxed);
         thread::spawn(move || {
+            struct Guard(Arc<AtomicU64>);
+            impl Drop for Guard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _guard = Guard(workers_clone);
+
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
             let mut line = String::new();
             {
-                let mut reader = BufReader::new(&stream);
+                let mut reader = BufReader::new((&stream).take(MAX_IPC_LINE_BYTES));
                 if reader.read_line(&mut line).is_err() {
                     return;
                 }
@@ -3304,6 +3549,59 @@ mod tests {
         let err2 = ModelRegistry::load(&dir, 1).err().expect("must reject tampered .gz");
         assert!(err2.contains("size mismatch") || err2.contains("SHA-256 mismatch"), "unexpected error: {err2}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gunzip_verified_bytes_decompresses_from_memory_and_enforces_cap() {
+        // Produce a genuine gzip stream via gzip -c to verify stdin/stdout round-trip and cap.
+        let mut child = Command::new("gzip")
+            .arg("-c")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("gzip -c should spawn");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"hello tinyasr\n")
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+
+        let out = gunzip_verified_bytes(&output.stdout, 64).expect("valid gzip should decompress");
+        assert_eq!(out, b"hello tinyasr\n");
+        // Cap smaller than decompressed output must fail
+        assert!(gunzip_verified_bytes(&output.stdout, 5).is_err());
+    }
+
+    #[test]
+    fn mic_validation_rejects_options_and_shell_metacharacters() {
+        assert!(is_valid_mic_name("@DEFAULT_SOURCE@"));
+        assert!(is_valid_mic_name("bluez_input.A4:C1:39:45:F8:E2"));
+        assert!(!is_valid_mic_name("--device=evil"));
+        assert!(!is_valid_mic_name("mic;rm -rf /"));
+        assert!(!is_valid_mic_name("mic with spaces"));
+    }
+
+    #[test]
+    fn symlink_artifact_is_refused_before_read() {
+        let dir = env::temp_dir().join(format!("tinyasr-sym-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("real.gz");
+        let link = dir.join("link.gz");
+        fs::write(&target, b"abc").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_verified_gz_bytes(
+            &link,
+            3,
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        )
+        .err()
+        .expect("must refuse symlink");
+        assert!(err.contains("symlink"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&dir);
     }
 }

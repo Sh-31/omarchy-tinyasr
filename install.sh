@@ -18,14 +18,14 @@ warn() { printf '\033[1;33m[tinyasr]\033[0m %s\n' "$*" >&2; }
 err()  { printf '\033[1;31m[tinyasr]\033[0m %s\n' "$*" >&2; exit 1; }
 
 # 1. Check required build & runtime dependencies
-for cmd in cargo pw-record wl-copy curl gzip; do
+for cmd in cargo parec wl-copy curl gzip; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     err "Missing required command: $cmd. Please install it via your system package manager first."
   fi
 done
 
-if ! command -v wtype >/dev/null 2>&1 && ! command -v ydotool >/dev/null 2>&1; then
-  warn "Neither wtype nor ydotool found: dictation will copy to clipboard, but auto-paste will be skipped."
+if ! command -v hyprctl >/dev/null 2>&1; then
+  warn "hyprctl not found: dictation will copy to clipboard, but auto-paste will be skipped."
 fi
 
 # 2. Build optimized native Rust daemon (zero external crates, vendored tinyasr-lib)

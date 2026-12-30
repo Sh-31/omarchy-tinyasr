@@ -157,23 +157,23 @@ tinyasr-dictation-switch status         # Check active backend & services
 
 - **Build-time**: `cargo` (Rust toolchain) — compiles the daemon and vendored pure-Rust `tinyasr-lib` with zero external crates.
 - **Runtime (required)**:
-  - `pipewire` (`pw-record`, `pw-play`) for microphone capture and chime playback
+  - `libpulse` / `pipewire-pulse` (`parec`, `paplay`, `pactl`) for microphone capture, chime playback, mic discovery, and media ducking
   - `wl-clipboard` (`wl-copy`, `wl-paste`) for clipboard copy and restore
-  - `curl` and `gzip` for downloading model packs from Hugging Face
+  - `curl` and `gzip` for verified model downloads and bounded in-memory decompression
 - **Runtime (optional)**:
-  - `wtype` or `ydotool` for auto-pasting into the active Wayland window
-  - `libpulse` (`pactl`) for PipeWire/PulseAudio microphone listing and media ducking
+  - `hyprctl` (`o.universal_paste` on Omarchy/Hyprland) for auto-pasting into the active Wayland window
+  - `ffmpeg` if using the CLI `tinyasr-dictate transcribe <audio_file>` command
   - `python-pyqt6` for the optional `tinyasr-tray` StatusNotifierItem drawer icon
-  - `libnotify` (`notify-send`) for backend switch notifications
+  - `libnotify` (`notify-send`) for backend switch and mic disconnect notifications
 
 ---
 
 ## Permissions & Security
 
 - **No `sudo` or `pkexec` is required.** All binaries, user units, models, and configs live strictly inside `$HOME` (`~/.local/bin`, `~/.config/systemd/user`, `~/.config/tinyasr-dictate`, `~/.local/share/tinyasr-dictate`).
-- **100% On-Device Speech Recognition**: Audio captured via `pw-record` is processed exclusively in-memory by the local `tinyasr-dictate` daemon and is never sent over the network.
-- **Explicit, Pinned, Digest-Verified Models (Install & Load Time)**: Network access occurs solely when you run `./install.sh` or `tinyasr-dictate models install|sync`, downloading gzipped model data files over HTTPS from an immutable commit (`0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`) of `TelegramMessenger/TinyASR` into `~/.local/share/tinyasr-dictate/models/`. Every artifact is stored as its pinned `.gz` file and verified against its exact byte size and SHA-256 digest **both** during setup (`install.sh` / `models sync` / `models verify`, replacing any missing, tampered, or unverified legacy unpacked files) **and** at daemon startup before bounded in-memory decompression (64 MiB download cap, 96 MiB decompressed cap). Unverified or unknown files on disk are never loaded. No remote scripts or binaries are executed.
-- **Private Local IPC & Clipboard**: The daemon listens on a `0600` user-private Unix domain socket (`$XDG_RUNTIME_DIR/tinyasr-dictate.sock`). Copying recent or historical transcripts happens inside the daemon via `copy-last` / `history copy <index>` (piped directly to `wl-copy`'s stdin) — private transcript text is never placed in command-line arguments (`/proc/<pid>/cmdline`).
+- **100% On-Device Speech Recognition**: Audio captured via `parec` is processed exclusively in-memory by the local `tinyasr-dictate` daemon and is never sent over the network.
+- **Explicit, Pinned, Digest-Verified Models (Single-Read, TOCTOU-Free)**: Network access occurs solely when you run `./install.sh` or `tinyasr-dictate models install|sync`, downloading gzipped model data files over HTTPS from an immutable commit (`0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239`) of `TelegramMessenger/TinyASR` into `~/.local/share/tinyasr-dictate/models/`. Every artifact is stored as its pinned `.gz` file, opened once (rejecting symlinks), verified against its exact byte size and SHA-256 digest in memory, and decompressed directly from those same verified in-memory bytes via `gzip -dc` stdin with a hard 96 MiB output cap (64 MiB download cap). Legacy unverified unpacked files and tampered artifacts are refused at load time and replaced during setup. No remote scripts or binaries are executed.
+- **Private Local IPC, Storage & Clipboard**: The daemon listens on a `0600` user-private Unix domain socket (`$XDG_RUNTIME_DIR/tinyasr-dictate.sock`), stores settings/history with `0700`/`0600` permissions, and handles clipboard copies inside the daemon via `copy-last` / `history copy <index>` (piped directly to `wl-copy`'s stdin) — private transcript text is never placed in command-line arguments (`/proc/<pid>/cmdline`).
 - **Safe QML UI**: All dynamic text elements in the plugin use `Text.PlainText` to prevent QML rich-text/markup injection.
 - **No Unsolicited Config Edits**: Installation never modifies `~/.config/hypr/bindings.lua` or other desktop configuration files.
 
@@ -196,7 +196,7 @@ rm -rf ~/.config/tinyasr-dictate ~/.local/share/tinyasr-dictate
 
 ## Known Limitations
 
-- **Auto-paste on XWayland / Terminals**: `wtype` sends `Ctrl+V` (or `Ctrl+Shift+V` where supported) to native Wayland windows; some apps or terminal emulators may require pressing `Ctrl+Shift+V` manually (the transcribed text is always placed on the clipboard first).
+- **Auto-paste**: Uses Omarchy's `hyprctl dispatch o.universal_paste`; on non-Hyprland compositors or windows that block synthetic paste, press `Ctrl+V` / `Ctrl+Shift+V` manually (the transcribed text is always placed on the clipboard first).
 - **Tray Drawer Icon**: Omarchy's tray drawer (`reysu.tray`) displays D-Bus `StatusNotifierItem` icons rather than arbitrary bar widgets, which is why `tinyasr-tray` runs as a lightweight companion user service alongside the QML plugin.
 - **CPU Performance**: Designed for modern x86_64 (`AVX2`) and ARM64 (`NEON`) CPUs; older CPUs without SIMD acceleration will transcribe more slowly (switch to `Beam 1` in Settings for faster decoding).
 

@@ -6,6 +6,7 @@ omarchy.tray). Left-click opens the native Omarchy TinyASR panel; right-click
 opens a quick language/control menu directly inside the drawer.
 """
 
+import html
 import json
 import signal
 import subprocess
@@ -102,6 +103,8 @@ def watch_loop(bridge: StateBridge, stop_evt: threading.Event):
             for line in proc.stdout:
                 if stop_evt.is_set():
                     break
+                if len(line) > 65536:
+                    continue
                 line = line.strip()
                 if not line.startswith("{"):
                     continue
@@ -112,7 +115,11 @@ def watch_loop(bridge: StateBridge, stop_evt: threading.Event):
                 except ValueError:
                     pass
             proc.terminate()
-            proc.wait(timeout=2)
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=2)
         except Exception:
             pass
         stop_evt.wait(2.5)
@@ -145,7 +152,7 @@ def main():
     lang_actions = {}
     for item in fetch_installed_langs():
         code = str(item.get("code", ""))
-        label = str(item.get("label", code))
+        label = str(item.get("label", code)).replace("&", "&&")[:64]
         if not code:
             continue
         act = QAction(label, menu)
@@ -187,10 +194,10 @@ def main():
     bridge = StateBridge()
 
     def apply_state(ev: dict):
-        phase = ev.get("phase", "idle")
-        lang = ev.get("lang", "auto")
-        label = ev.get("lang_label", lang)
-        beam = ev.get("beam", 4)
+        phase = str(ev.get("phase", "idle"))
+        lang = str(ev.get("lang", "auto"))
+        label = html.escape(str(ev.get("lang_label", lang))[:64])
+        beam = int(ev.get("beam", 4)) if str(ev.get("beam", 4)).isdigit() else 4
         has_sw = bool(ev.get("has_superwhisper", False))
         act_sw_sep.setVisible(has_sw)
         act_sw.setVisible(has_sw)
