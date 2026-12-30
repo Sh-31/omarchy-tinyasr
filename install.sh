@@ -47,20 +47,13 @@ install -m 0644 "${SCRIPT_DIR}/systemd/tinyasr-dictate.service" "${SYSTEMD_DIR}/
 install -m 0644 "${SCRIPT_DIR}/systemd/tinyasr-tray.service" "${SYSTEMD_DIR}/tinyasr-tray.service"
 info "Installed systemd user units to ${SYSTEMD_DIR}"
 
-# 5. Download TinyASR model data from Hugging Face (only if requested or no packs exist yet)
+# 5. Verify existing model artifacts (or replace legacy/missing ones) with pinned SHA-256 packs
 if [ "$#" -gt 0 ]; then
-  info "Installing requested language packs: $*"
+  info "Verifying/installing requested language packs: $*"
   "${BIN_DIR}/tinyasr-dictate" models install "$@"
 else
-  shopt -s nullglob
-  existing_packs=("${MODELS_DIR}"/*.tzf)
-  shopt -u nullglob
-  if [ "${#existing_packs[@]}" -eq 0 ] || [ ! -f "${MODELS_DIR}/silero_vad.onnx" ]; then
-    info "Downloading core VAD/LID files and default English/Russian/Ukrainian pack (en-ru-uk)..."
-    "${BIN_DIR}/tinyasr-dictate" models install en-ru-uk
-  else
-    info "Existing model packs detected in ${MODELS_DIR}; skipping download."
-  fi
+  info "Verifying installed models against pinned SHA-256 digests (or installing default en-ru-uk pack)..."
+  "${BIN_DIR}/tinyasr-dictate" models sync
 fi
 
 # 6. Enable & start systemd user services

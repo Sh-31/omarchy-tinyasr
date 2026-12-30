@@ -287,41 +287,79 @@ struct ModelRegistry {
 }
 
 impl ModelRegistry {
-    fn load(models_dir: &Path, threads: usize) -> Result<Self, String> {
-        let vad_path = models_dir.join("silero_vad.onnx");
-        if !vad_path.exists() {
+    fn load(models_dir: &Path, threads: usize) -> Result<(Self, Vec<u8>), String> {
+        let vad_core = find_official_core("silero_vad.onnx")
+            .ok_or_else(|| "internal error: missing pinned VAD metadata".to_string())?;
+        let vad_gz_path = models_dir.join("silero_vad.onnx.gz");
+        if !vad_gz_path.exists() {
+            if models_dir.join("silero_vad.onnx").exists() {
+                return Err(format!(
+                    "unverified legacy VAD file found at {}. Run `tinyasr-dictate models sync` to replace with SHA-256-verified models.",
+                    models_dir.display()
+                ));
+            }
             return Err(format!(
-                "missing VAD model at {}. Run `tinyasr-dictate models install en-ru-uk` or install.sh first.",
-                vad_path.display()
+                "missing verified VAD model at {}. Run `tinyasr-dictate models sync` or install.sh first.",
+                vad_gz_path.display()
             ));
         }
-        let para_path = models_dir.join("tinypar.tpar");
-        let para_opt = if para_path.exists() {
-            Some(para_path.as_path())
+        let vad_bytes = load_verified_gz_bytes(&vad_gz_path, vad_core.gz_size, vad_core.gz_sha256)?;
+
+        let para_bytes = if let Some(para_core) = find_official_core("tinypar.tpar") {
+            let para_gz_path = models_dir.join("tinypar.tpar.gz");
+            if para_gz_path.exists() {
+                Some(load_verified_gz_bytes(
+                    &para_gz_path,
+                    para_core.gz_size,
+                    para_core.gz_sha256,
+                )?)
+            } else {
+                None
+            }
         } else {
             None
         };
 
-        let mut tzf_files: Vec<PathBuf> = fs::read_dir(models_dir)
+        let mut verified_packs: Vec<(&'static OfficialPack, PathBuf)> = Vec::new();
+        let mut has_legacy_unverified_tzf = false;
+        for entry in fs::read_dir(models_dir)
             .map_err(|e| format!("cannot read models dir {}: {e}", models_dir.display()))?
-            .filter_map(|e| e.ok().map(|de| de.path()))
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("tzf"))
-            .collect();
-        tzf_files.sort();
+        {
+            let Ok(de) = entry else { continue };
+            let path = de.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if let Some(stem) = fname.strip_suffix(".tzf.gz") {
+                if let Some(pack) = find_official_pack(stem) {
+                    verified_packs.push((pack, path));
+                } else {
+                    eprintln!(
+                        "[tinyasr-dictate] Ignoring unpinned model file: {}",
+                        path.display()
+                    );
+                }
+            } else if fname.ends_with(".tzf") {
+                has_legacy_unverified_tzf = true;
+            }
+        }
 
         // Prioritize en-ru-uk first so English is preferred over secondary packs that also include en
-        tzf_files.sort_by_key(|p| {
-            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-            match stem {
-                "en-ru-uk" => (0, stem.to_string()),
-                "ar" => (1, stem.to_string()),
-                _ => (2, stem.to_string()),
-            }
+        verified_packs.sort_by_key(|(pack, _)| match pack.name {
+            "en-ru-uk" => (0, pack.name.to_string()),
+            "ar" => (1, pack.name.to_string()),
+            _ => (2, pack.name.to_string()),
         });
 
-        if tzf_files.is_empty() {
+        if verified_packs.is_empty() {
+            if has_legacy_unverified_tzf {
+                return Err(format!(
+                    "only unverified legacy .tzf files found in {}. Run `tinyasr-dictate models sync` to replace with SHA-256-verified models.",
+                    models_dir.display()
+                ));
+            }
             return Err(format!(
-                "no .tzf speech models found in {}. Run `tinyasr-dictate models install en-ru-uk`.",
+                "no verified .tzf.gz speech models found in {}. Run `tinyasr-dictate models sync`.",
                 models_dir.display()
             ));
         }
@@ -331,10 +369,14 @@ impl ModelRegistry {
         let mut available_langs = Vec::new();
         let mut lid_candidates = Vec::new();
 
-        for path in tzf_files {
-            let mut m = Models::load_file(&path, &vad_path)
-                .map_err(|e| format!("load {}: {e}", path.display()))?;
-            m.set_para_file(para_opt)
+        for (pack, path) in verified_packs {
+            let asr_bytes = load_verified_gz_bytes(&path, pack.gz_size, pack.gz_sha256)?;
+            let mut m = Models::load(tinyasr::Files {
+                asr: &asr_bytes,
+                vad: &vad_bytes,
+            })
+            .map_err(|e| format!("load {}: {e}", path.display()))?;
+            m.set_para(para_bytes.as_deref())
                 .map_err(|e| format!("set_para {}: {e}", path.display()))?;
             m.set_threads(threads);
 
@@ -353,12 +395,15 @@ impl ModelRegistry {
             models.push(Arc::new(m));
         }
 
-        Ok(Self {
-            models,
-            lang_to_model,
-            available_langs,
-            lid_candidates,
-        })
+        Ok((
+            Self {
+                models,
+                lang_to_model,
+                available_langs,
+                lid_candidates,
+            },
+            vad_bytes,
+        ))
     }
 
     fn normalize_lang(&self, raw: &str) -> Option<String> {
@@ -645,6 +690,10 @@ fn copy_bounded_stream<R: Read, W: Write>(
     Ok(total)
 }
 
+fn find_official_core(filename: &str) -> Option<&'static PinnedAsset> {
+    OFFICIAL_CORE_FILES.iter().find(|c| c.filename == filename)
+}
+
 fn find_official_pack(name: &str) -> Option<&'static OfficialPack> {
     OFFICIAL_PACKS.iter().find(|p| p.name == name)
 }
@@ -653,7 +702,69 @@ fn is_valid_pack(name: &str) -> bool {
     find_official_pack(name).is_some()
 }
 
-fn download_and_gunzip(
+/// Independently verify an on-disk `.gz` model artifact against its pinned size and SHA-256 digest.
+fn verify_pinned_gz(path: &Path, expected_size: u64, expected_sha256: &str) -> Result<(), String> {
+    if expected_size > MAX_COMPRESSED_BYTES {
+        return Err(format!(
+            "asset {} exceeds max compressed cap",
+            path.display()
+        ));
+    }
+    let (actual_size, actual_sha) = sha256_file_bounded(path, MAX_COMPRESSED_BYTES)?;
+    if actual_size != expected_size {
+        return Err(format!(
+            "size mismatch for {}: expected {expected_size} bytes, got {actual_size}",
+            path.display()
+        ));
+    }
+    if actual_sha != expected_sha256 {
+        return Err(format!(
+            "SHA-256 mismatch for {}: expected {expected_sha256}, got {actual_sha}",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Verify an on-disk `.gz` artifact's SHA-256 and decompress it in memory with a hard output cap.
+fn load_verified_gz_bytes(
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<Vec<u8>, String> {
+    verify_pinned_gz(path, expected_size, expected_sha256)?;
+    let mut child = Command::new("gzip")
+        .arg("-dc")
+        .arg(path)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("gzip failed for {}: {e}", path.display()))?;
+    let mut out = Vec::new();
+    let copy_res = match child.stdout.take() {
+        Some(mut stdout) => copy_bounded_stream(&mut stdout, &mut out, MAX_DECOMPRESSED_BYTES),
+        None => Err("failed to capture gzip stdout".to_string()),
+    };
+    if let Err(e) = copy_res {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(format!("failed to decompress {}: {e}", path.display()));
+    }
+    let dec = child
+        .wait()
+        .map_err(|e| format!("gzip wait failed for {}: {e}", path.display()))?;
+    if !dec.success() {
+        return Err(format!(
+            "failed to decompress {} (gzip exit {dec})",
+            path.display()
+        ));
+    }
+    Ok(out)
+}
+
+/// Download a pinned `.gz` model artifact from HF_MODELS_COMMIT, verify its exact size & SHA-256,
+/// validate bounded decompression, and atomically move it into place as `<filename>.gz`.
+fn download_verified_gz(
     filename: &str,
     gz_size: u64,
     gz_sha256: &str,
@@ -667,10 +778,8 @@ fn download_and_gunzip(
     let gz_name = format!("{filename}.gz");
     let url = format!("{HF_MODELS_BASE}{gz_name}");
     let gz_tmp = dest_dir.join(format!("{gz_name}.part"));
-    let out_path = dest_dir.join(filename);
-    let out_tmp = dest_dir.join(format!("{filename}.part"));
+    let gz_dest = dest_dir.join(&gz_name);
     let _ = fs::remove_file(&gz_tmp);
-    let _ = fs::remove_file(&out_tmp);
 
     let max_filesize_arg = gz_size.min(MAX_COMPRESSED_BYTES).to_string();
     eprintln!(
@@ -703,28 +812,13 @@ fn download_and_gunzip(
         return Err(format!("failed to download {gz_name} (curl exit {status})"));
     }
 
-    // Independently verify exact compressed size and SHA-256 digest before decompressing.
-    let (actual_size, actual_sha) = match sha256_file_bounded(&gz_tmp, MAX_COMPRESSED_BYTES) {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = fs::remove_file(&gz_tmp);
-            return Err(e);
-        }
-    };
-    if actual_size != gz_size {
+    // Independently verify exact compressed size and SHA-256 digest before accepting the artifact.
+    if let Err(e) = verify_pinned_gz(&gz_tmp, gz_size, gz_sha256) {
         let _ = fs::remove_file(&gz_tmp);
-        return Err(format!(
-            "size mismatch for {gz_name}: expected {gz_size} bytes, got {actual_size}"
-        ));
-    }
-    if actual_sha != gz_sha256 {
-        let _ = fs::remove_file(&gz_tmp);
-        return Err(format!(
-            "SHA-256 mismatch for {gz_name}: expected {gz_sha256}, got {actual_sha}"
-        ));
+        return Err(e);
     }
 
-    // Decompress with a hard output byte cap to prevent decompression bombs.
+    // Verify bounded decompression succeeds within MAX_DECOMPRESSED_BYTES before replacing destination.
     let mut child = Command::new("gzip")
         .arg("-dc")
         .arg(&gz_tmp)
@@ -735,42 +829,101 @@ fn download_and_gunzip(
             let _ = fs::remove_file(&gz_tmp);
             format!("gzip failed: {e}")
         })?;
-    let mut out_file = fs::File::create(&out_tmp).map_err(|e| {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_file(&gz_tmp);
-        format!("cannot create {}: {e}", out_tmp.display())
-    })?;
+    let mut sink = std::io::sink();
     let copy_res = match child.stdout.take() {
-        Some(mut stdout) => copy_bounded_stream(&mut stdout, &mut out_file, MAX_DECOMPRESSED_BYTES),
+        Some(mut stdout) => copy_bounded_stream(&mut stdout, &mut sink, MAX_DECOMPRESSED_BYTES),
         None => Err("failed to capture gzip stdout".to_string()),
     };
     if let Err(e) = copy_res {
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_file(&gz_tmp);
-        let _ = fs::remove_file(&out_tmp);
-        return Err(format!("failed to decompress {gz_name}: {e}"));
+        return Err(format!("failed to validate gzip stream {gz_name}: {e}"));
     }
     let dec = child.wait().map_err(|e| {
         let _ = fs::remove_file(&gz_tmp);
-        let _ = fs::remove_file(&out_tmp);
         format!("gzip wait failed: {e}")
     })?;
-    let _ = fs::remove_file(&gz_tmp);
     if !dec.success() {
-        let _ = fs::remove_file(&out_tmp);
-        return Err(format!("failed to decompress {gz_name} (gzip exit {dec})"));
+        let _ = fs::remove_file(&gz_tmp);
+        return Err(format!(
+            "failed to validate gzip stream {gz_name} (gzip exit {dec})"
+        ));
     }
-    fs::rename(&out_tmp, &out_path).map_err(|e| {
-        let _ = fs::remove_file(&out_tmp);
+
+    fs::rename(&gz_tmp, &gz_dest).map_err(|e| {
+        let _ = fs::remove_file(&gz_tmp);
         format!(
             "cannot move {} -> {}: {e}",
-            out_tmp.display(),
-            out_path.display()
+            gz_tmp.display(),
+            gz_dest.display()
         )
     })?;
-    Ok(out_path)
+    Ok(gz_dest)
+}
+
+/// Verify an existing `.gz` artifact (never trusting filename alone); re-download if missing or invalid.
+/// Also removes any legacy unverified unpacked file of the same name.
+fn ensure_verified_gz(
+    filename: &str,
+    gz_size: u64,
+    gz_sha256: &str,
+    dest_dir: &Path,
+) -> Result<bool, String> {
+    let gz_path = dest_dir.join(format!("{filename}.gz"));
+    let legacy_path = dest_dir.join(filename);
+    let already_valid = if gz_path.exists() {
+        match verify_pinned_gz(&gz_path, gz_size, gz_sha256) {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("[tinyasr-dictate] Re-downloading invalid artifact ({e})");
+                let _ = fs::remove_file(&gz_path);
+                false
+            }
+        }
+    } else {
+        false
+    };
+    if !already_valid {
+        download_verified_gz(filename, gz_size, gz_sha256, dest_dir)?;
+    }
+    if legacy_path.exists() {
+        eprintln!(
+            "[tinyasr-dictate] Removing unverified legacy model file {}",
+            legacy_path.display()
+        );
+        let _ = fs::remove_file(&legacy_path);
+    }
+    Ok(!already_valid)
+}
+
+fn discover_existing_pack_names(dir: &Path) -> Vec<&'static str> {
+    let mut found: Vec<&'static str> = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let stem = fname
+            .strip_suffix(".tzf.gz")
+            .or_else(|| fname.strip_suffix(".tzf"));
+        if let Some(s) = stem {
+            if let Some(pack) = find_official_pack(s) {
+                if !found.contains(&pack.name) {
+                    found.push(pack.name);
+                }
+            }
+        }
+    }
+    found.sort_by_key(|&name| match name {
+        "en-ru-uk" => (0, name),
+        "ar" => (1, name),
+        _ => (2, name),
+    });
+    found
 }
 
 fn run_models_cli(args: &[String]) -> Result<(), String> {
@@ -782,37 +935,65 @@ fn run_models_cli(args: &[String]) -> Result<(), String> {
             println!("Pinned commit:    {}", HF_MODELS_COMMIT);
             println!();
             for pack in OFFICIAL_PACKS {
-                let installed = dir.join(format!("{}.tzf", pack.name)).exists();
-                let mark = if installed { "[installed]" } else { "           " };
+                let gz_path = dir.join(format!("{}.tzf.gz", pack.name));
+                let legacy_path = dir.join(format!("{}.tzf", pack.name));
+                let mark = if gz_path.exists() {
+                    "[installed]"
+                } else if legacy_path.exists() {
+                    "[legacy]   "
+                } else {
+                    "           "
+                };
                 println!("  {mark}  {:<20}  {}", pack.name, pack.desc);
             }
             println!("\nInstall a pack:  tinyasr-dictate models install <pack>");
+            println!("Verify/migrate:  tinyasr-dictate models sync");
+            println!("Check digests:   tinyasr-dictate models verify");
             println!("Remove a pack:   tinyasr-dictate models remove <pack>");
             Ok(())
         }
-        "install" => {
-            if args.len() < 2 {
-                return Err("usage: tinyasr-dictate models install <pack> [pack2 ...]".to_string());
-            }
-            // Ensure core support files exist first (pinned + SHA-256 verified)
-            for &core in OFFICIAL_CORE_FILES {
-                if !dir.join(core.filename).exists() {
-                    download_and_gunzip(core.filename, core.gz_size, core.gz_sha256, &dir)?;
+        "install" | "sync" => {
+            let target_packs: Vec<String> = if sub == "sync" {
+                let existing = discover_existing_pack_names(&dir);
+                if existing.is_empty() {
+                    vec!["en-ru-uk".to_string()]
+                } else {
+                    existing.into_iter().map(String::from).collect()
                 }
-            }
-            for pack_arg in &args[1..] {
-                let p = pack_arg.trim();
-                let Some(pack) = find_official_pack(p) else {
+            } else {
+                if args.len() < 2 {
+                    return Err(
+                        "usage: tinyasr-dictate models install <pack> [pack2 ...]".to_string()
+                    );
+                }
+                args[1..].iter().map(|s| s.trim().to_string()).collect()
+            };
+
+            for p in &target_packs {
+                if !is_valid_pack(p) {
                     return Err(format!(
                         "unknown pack '{p}'. Run `tinyasr-dictate models list` to see official packs."
                     ));
-                };
+                }
+            }
+
+            // Always verify (or replace) core support files via SHA-256 — never trust filenames alone.
+            for &core in OFFICIAL_CORE_FILES {
+                let downloaded =
+                    ensure_verified_gz(core.filename, core.gz_size, core.gz_sha256, &dir)?;
+                if downloaded {
+                    println!("Verified and installed core asset: {}", core.filename);
+                }
+            }
+            for p in &target_packs {
+                let pack = find_official_pack(p).unwrap();
                 let filename = format!("{}.tzf", pack.name);
-                if dir.join(&filename).exists() {
-                    println!("Already installed: {p}");
-                } else {
-                    download_and_gunzip(&filename, pack.gz_size, pack.gz_sha256, &dir)?;
+                let downloaded =
+                    ensure_verified_gz(&filename, pack.gz_size, pack.gz_sha256, &dir)?;
+                if downloaded {
                     println!("Installed and verified: {p}");
+                } else {
+                    println!("Verified existing pack: {p}");
                 }
             }
             println!("Restarting daemon if running...");
@@ -820,6 +1001,61 @@ fn run_models_cli(args: &[String]) -> Result<(), String> {
                 .args(["--user", "try-restart", "tinyasr-dictate.service"])
                 .status();
             Ok(())
+        }
+        "verify" => {
+            let mut failures = Vec::new();
+            for &core in OFFICIAL_CORE_FILES {
+                let gz = dir.join(format!("{}.gz", core.filename));
+                if !gz.exists() {
+                    failures.push(format!("missing core asset {}", gz.display()));
+                } else if let Err(e) = verify_pinned_gz(&gz, core.gz_size, core.gz_sha256) {
+                    failures.push(e);
+                } else {
+                    println!("OK  {}.gz", core.filename);
+                }
+                let legacy = dir.join(core.filename);
+                if legacy.exists() {
+                    failures.push(format!(
+                        "unverified legacy file present: {} (run `tinyasr-dictate models sync`)",
+                        legacy.display()
+                    ));
+                }
+            }
+            let mut verified_pack_count = 0usize;
+            for pack in OFFICIAL_PACKS {
+                let gz = dir.join(format!("{}.tzf.gz", pack.name));
+                if gz.exists() {
+                    match verify_pinned_gz(&gz, pack.gz_size, pack.gz_sha256) {
+                        Ok(()) => {
+                            println!("OK  {}.tzf.gz", pack.name);
+                            verified_pack_count += 1;
+                        }
+                        Err(e) => failures.push(e),
+                    }
+                }
+                let legacy = dir.join(format!("{}.tzf", pack.name));
+                if legacy.exists() {
+                    failures.push(format!(
+                        "unverified legacy file present: {} (run `tinyasr-dictate models sync`)",
+                        legacy.display()
+                    ));
+                }
+            }
+            if verified_pack_count == 0 {
+                failures.push(format!(
+                    "no verified language packs found in {}",
+                    dir.display()
+                ));
+            }
+            if failures.is_empty() {
+                println!(
+                    "All {} installed pack(s) and core files match pinned commit {}.",
+                    verified_pack_count, HF_MODELS_COMMIT
+                );
+                Ok(())
+            } else {
+                Err(failures.join("\n"))
+            }
         }
         "remove" => {
             let Some(pack) = args.get(1) else {
@@ -829,9 +1065,16 @@ fn run_models_cli(args: &[String]) -> Result<(), String> {
             if !is_valid_pack(p) {
                 return Err(format!("unknown pack '{p}'"));
             }
-            let path = dir.join(format!("{p}.tzf"));
-            if path.exists() {
-                fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+            let mut removed = false;
+            for fname in [format!("{p}.tzf.gz"), format!("{p}.tzf")] {
+                let path = dir.join(fname);
+                if path.exists() {
+                    fs::remove_file(&path)
+                        .map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
+                    removed = true;
+                }
+            }
+            if removed {
                 println!("Removed: {p}");
                 let _ = Command::new("systemctl")
                     .args(["--user", "try-restart", "tinyasr-dictate.service"])
@@ -841,7 +1084,7 @@ fn run_models_cli(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        _ => Err("usage: tinyasr-dictate models <list|install|remove> [pack]".to_string()),
+        _ => Err("usage: tinyasr-dictate models <list|install|sync|verify|remove> [pack]".to_string()),
     }
 }
 
@@ -2012,15 +2255,17 @@ struct Engine {
 impl Engine {
     fn load(models_dir: &Path, threads: usize) -> Result<Self, String> {
         let t0 = Instant::now();
-        let registry = Arc::new(ModelRegistry::load(models_dir, threads)?);
+        let (registry_raw, vad_bytes) = ModelRegistry::load(models_dir, threads)?;
+        let registry = Arc::new(registry_raw);
 
-        let vad_path = models_dir.join("silero_vad.onnx");
-        let lid_path = models_dir.join("tinylid.bin");
-        let lid = if lid_path.exists() {
-            let vad_bytes = fs::read(&vad_path)
-                .map_err(|e| format!("cannot read {}: {e}", vad_path.display()))?;
-            let mut m = tinyasr::lid::Model::from_file(&lid_path)
-                .map_err(|e| format!("load {}: {e}", lid_path.display()))?;
+        let lid_gz_path = models_dir.join("tinylid.bin.gz");
+        let lid = if lid_gz_path.exists() {
+            let lid_core = find_official_core("tinylid.bin")
+                .ok_or_else(|| "internal error: missing pinned LID metadata".to_string())?;
+            let lid_bytes =
+                load_verified_gz_bytes(&lid_gz_path, lid_core.gz_size, lid_core.gz_sha256)?;
+            let mut m = tinyasr::lid::Model::from_bytes(&lid_bytes)
+                .map_err(|e| format!("load {}: {e}", lid_gz_path.display()))?;
             m.set_vad(&vad_bytes)
                 .map_err(|e| format!("lid set_vad: {e}"))?;
             m.set_threads(threads);
@@ -2817,7 +3062,7 @@ Commands:
   start | stop | toggle | cancel             Control push-to-talk recording
   lang [code|auto|cycle]                     Show, set, or cycle language/dialect
   langs                                      List installed language codes (JSON)
-  models <list|install|remove> [pack...]     Manage TinyASR language packs (75 languages)
+  models <list|install|sync|verify|remove>   Manage & SHA-256 verify TinyASR language packs (75 languages)
   set <key> <value>                          Update setting (indicator, glow_color, live_preview, sounds, duck, auto_paste, restore_clipboard, history_enabled, mic, beam)
   beam [1..8]                                Show or set beam width (default: 4)
   mics                                       List available PipeWire microphones (JSON)
@@ -3023,5 +3268,42 @@ mod tests {
             extract_json_string_field(line, "text").as_deref(),
             Some("Line 1\n\"أهلاً\" \\ A")
         );
+    }
+
+    #[test]
+    fn verify_pinned_gz_rejects_missing_wrong_size_and_tampered() {
+        let dir = env::temp_dir().join(format!("tinyasr-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let p = dir.join("sample.gz");
+        assert!(verify_pinned_gz(&p, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").is_err());
+
+        fs::write(&p, b"abc").unwrap();
+        assert!(verify_pinned_gz(&p, 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").is_ok());
+        assert!(verify_pinned_gz(&p, 4, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad").is_err());
+        assert!(verify_pinned_gz(&p, 3, "0000000000000000000000000000000000000000000000000000000000000000").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn model_registry_refuses_legacy_unverified_and_tampered_files() {
+        let dir = env::temp_dir().join(format!("tinyasr-reg-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Legacy unpacked files alone must be rejected (never loaded on filename).
+        fs::write(dir.join("silero_vad.onnx"), b"fake-vad").unwrap();
+        fs::write(dir.join("en-ru-uk.tzf"), b"fake-asr").unwrap();
+        let err = ModelRegistry::load(&dir, 1).err().expect("must reject legacy unpacked files");
+        assert!(err.contains("unverified legacy"), "unexpected error: {err}");
+
+        // Tampered .gz file with pinned name must fail SHA-256 verification before decompression.
+        fs::write(dir.join("silero_vad.onnx.gz"), b"tampered-vad").unwrap();
+        let err2 = ModelRegistry::load(&dir, 1).err().expect("must reject tampered .gz");
+        assert!(err2.contains("size mismatch") || err2.contains("SHA-256 mismatch"), "unexpected error: {err2}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
