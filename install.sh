@@ -86,10 +86,9 @@ Next steps:
 
   4. Optional: Add push-to-talk keybindings to ~/.config/hypr/bindings.lua:
        -- Hold F8 to dictate (release to transcribe & paste)
-       bind  = ", F8, exec, ~/.local/bin/tinyasr-dictate start"
-       bindr = ", F8, exec, ~/.local/bin/tinyasr-dictate stop"
+       o.bind_hold("F8", "TinyASR start dictation", "~/.local/bin/tinyasr-dictate start", "TinyASR stop dictation", "~/.local/bin/tinyasr-dictate stop")
        -- Cycle language / open TinyASR control panel
-       bind  = "SUPER SHIFT, H, exec, ~/.local/bin/tinyasr-dictate lang cycle"
-       bind  = "SUPER ALT, H, exec, quickshell ipc -p /usr/share/omarchy/shell call shell toggle io.github.sh-31.tinyasr ''"
+       o.bind("SUPER + SHIFT + H", "Cycle TinyASR language", "~/.local/bin/tinyasr-dictate lang cycle")
+       o.bind("SUPER + ALT + H", "TinyASR control panel", { panel = "io.github.sh-31.tinyasr" })
 
 EOF

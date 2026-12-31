@@ -66,18 +66,16 @@ Ensure `~/.local/bin` is in your `PATH`.
 
 ```lua
 -- Push-to-talk: hold F8 to speak, release to transcribe & paste
-bind  = ", F8, exec, ~/.local/bin/tinyasr-dictate start"
-bindr = ", F8, exec, ~/.local/bin/tinyasr-dictate stop"
+o.bind_hold("F8", "TinyASR start dictation", "~/.local/bin/tinyasr-dictate start", "TinyASR stop dictation", "~/.local/bin/tinyasr-dictate stop")
 
 -- Cycle through installed languages
-bind  = "SUPER SHIFT, H, exec, ~/.local/bin/tinyasr-dictate lang cycle"
+o.bind("SUPER + SHIFT + H", "Cycle TinyASR language", "~/.local/bin/tinyasr-dictate lang cycle")
 
 -- Toggle the floating TinyASR control panel
-bind  = "SUPER ALT, H, exec, quickshell ipc -p /usr/share/omarchy/shell call shell toggle io.github.sh-31.tinyasr ''"
+o.bind("SUPER + ALT + H", "TinyASR control panel", { panel = "io.github.sh-31.tinyasr" })
 
 -- Optional: bind a mouse side button (e.g. Mouse5 = mouse:276) for push-to-talk
-bind  = ", mouse:276, exec, ~/.local/bin/tinyasr-dictate start"
-bindr = ", mouse:276, exec, ~/.local/bin/tinyasr-dictate stop"
+o.bind_hold("mouse:276", "TinyASR start dictation", "~/.local/bin/tinyasr-dictate start", "TinyASR stop dictation", "~/.local/bin/tinyasr-dictate stop")
 ```
 
 ### Bar Widget vs. Tray Drawer
