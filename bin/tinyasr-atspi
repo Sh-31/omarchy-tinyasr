@@ -413,8 +413,51 @@ def cmd_watch_edits(req):
             break
 
     if latest_text is not None and latest_text != initial_text:
-        return out({"edited": True, "before_text": initial_text, "after_text": latest_text})
+        b_win, a_win = extract_window_pair(initial_text, latest_text, pasted, radius=512)
+        return out({"edited": True, "before_text": b_win, "after_text": a_win})
     return out({"edited": False})
+
+
+def extract_window(full_text, center_start, center_end, radius=512):
+    """Return a whitespace-aligned slice around [center_start, center_end) capped near 2*radius chars."""
+    n = len(full_text)
+    lo = max(0, center_start - radius)
+    hi = min(n, center_end + radius)
+    if lo > 0:
+        sp = full_text.find(" ", lo, min(hi, lo + 64))
+        if sp != -1:
+            lo = sp + 1
+    if hi < n:
+        sp = full_text.rfind(" ", max(lo, hi - 64), hi)
+        if sp != -1:
+            hi = sp
+    return full_text[lo:hi]
+
+
+def extract_window_pair(before_text, after_text, pasted, radius=512):
+    """Trim before/after texts to a small window around the edited span to avoid large IPC payloads."""
+    if len(before_text) <= 2048 and len(after_text) <= 2048:
+        return before_text, after_text
+    # Find differing span via common prefix/suffix first.
+    min_len = min(len(before_text), len(after_text))
+    prefix = 0
+    while prefix < min_len and before_text[prefix] == after_text[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < (min_len - prefix) and before_text[-1 - suffix] == after_text[-1 - suffix]:
+        suffix += 1
+    b_end = len(before_text) - suffix
+    a_end = len(after_text) - suffix
+    if prefix == b_end and prefix == a_end and pasted:
+        pos = before_text.lower().find(pasted.strip().lower())
+        if pos != -1:
+            prefix = pos
+            b_end = pos + len(pasted.strip())
+            a_end = b_end
+    return (
+        extract_window(before_text, prefix, b_end, radius=radius),
+        extract_window(after_text, prefix, a_end, radius=radius),
+    )
 
 
 def main():

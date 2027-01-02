@@ -2094,16 +2094,23 @@ fn set_sink_input_mute(id: &str, muted: bool) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MutedStream {
+    id: String,
+    restore_key: Option<String>,
+}
+
 enum PlaybackAction {
     None,
     Ducked(Vec<DuckedStream>),
     Paused(Vec<String>),
-    Muted(Vec<String>),
+    Muted(Vec<MutedStream>),
 }
 
 struct MediaDuckState {
     recording_active: bool,
     pending: HashMap<String, PendingRestore>,
+    pending_unmute: HashSet<String>,
     watcher_running: bool,
 }
 
@@ -2117,6 +2124,7 @@ impl MediaDuckManager {
             state: Mutex::new(MediaDuckState {
                 recording_active: false,
                 pending: HashMap::new(),
+                pending_unmute: HashSet::new(),
                 watcher_running: false,
             }),
         }
@@ -2140,31 +2148,137 @@ impl MediaDuckManager {
         }
     }
 
-    fn mute_active(&self) -> Vec<String> {
-        let mut muted_ids = Vec::new();
+    fn mute_active(self: &Arc<Self>) -> Vec<MutedStream> {
+        let pending_unmute_snap = {
+            let mut st = self.state.lock().unwrap();
+            st.recording_active = true;
+            st.pending_unmute.clone()
+        };
+
+        let mut muted = Vec::new();
         for si in list_sink_inputs() {
-            if si.is_self || si.is_notification || si.corked || si.muted {
+            if si.is_self || si.is_notification || si.corked {
+                continue;
+            }
+            if si.muted {
+                // Stream reopened muted from an earlier orphaned hold; keep tracking it so release unmutes it.
+                if si
+                    .restore_key
+                    .as_deref()
+                    .is_some_and(|k| pending_unmute_snap.contains(k))
+                {
+                    muted.push(MutedStream {
+                        id: si.id,
+                        restore_key: si.restore_key,
+                    });
+                }
                 continue;
             }
             if set_sink_input_mute(&si.id, true) {
-                muted_ids.push(si.id);
+                muted.push(MutedStream {
+                    id: si.id,
+                    restore_key: si.restore_key,
+                });
             }
         }
-        muted_ids
+        muted
     }
 
-    fn unmute_streams(&self, ids: Vec<String>) {
-        if ids.is_empty() {
-            return;
-        }
-        let live: HashMap<String, SinkInputInfo> = list_sink_inputs()
-            .into_iter()
-            .map(|s| (s.id.clone(), s))
-            .collect();
-        for id in ids {
-            if live.get(&id).is_some_and(|si| si.muted) {
-                let _ = set_sink_input_mute(&id, false);
+    fn unmute_streams(self: &Arc<Self>, muted: Vec<MutedStream>) {
+        let existing_pending = {
+            let mut st = self.state.lock().unwrap();
+            st.recording_active = false;
+            if muted.is_empty() && st.pending_unmute.is_empty() {
+                return;
             }
+            st.pending_unmute.clone()
+        };
+
+        let live = list_sink_inputs();
+        let live_by_id: HashMap<&str, &SinkInputInfo> =
+            live.iter().map(|s| (s.id.as_str(), s)).collect();
+
+        let mut restored_ids = HashSet::<String>::new();
+        let mut restored_keys = HashSet::<String>::new();
+
+        // Layer 1: Unmute any stream whose original Sink Input ID is still live.
+        for m in &muted {
+            if let Some(si) = live_by_id.get(m.id.as_str()) {
+                if si.muted {
+                    let _ = set_sink_input_mute(&m.id, false);
+                }
+                restored_ids.insert(m.id.clone());
+                if let Some(k) = &m.restore_key {
+                    restored_keys.insert(k.clone());
+                }
+            }
+        }
+
+        // Layer 2: Fallback by WirePlumber restore_key if a muted stream was recreated mid-hold.
+        let mut key_candidates = Vec::<String>::new();
+        for m in &muted {
+            if !restored_ids.contains(&m.id) {
+                if let Some(k) = &m.restore_key {
+                    if !restored_keys.contains(k) {
+                        key_candidates.push(k.clone());
+                    }
+                }
+            }
+        }
+        for k in &existing_pending {
+            if !restored_keys.contains(k) {
+                key_candidates.push(k.clone());
+            }
+        }
+
+        for key in key_candidates {
+            if restored_keys.contains(&key) {
+                continue;
+            }
+            let matching: Vec<&SinkInputInfo> = live
+                .iter()
+                .filter(|si| {
+                    !restored_ids.contains(&si.id)
+                        && si.restore_key.as_deref() == Some(key.as_str())
+                })
+                .collect();
+            if !matching.is_empty() {
+                for si in matching {
+                    if si.muted {
+                        let _ = set_sink_input_mute(&si.id, false);
+                    }
+                    restored_ids.insert(si.id.clone());
+                }
+                restored_keys.insert(key);
+            }
+        }
+
+        // Layer 3: Keep watching `pactl subscribe` so an app that closed all streams while muted
+        // gets unmuted immediately when it opens its next stream (clearing WirePlumber's mute state).
+        let should_spawn = {
+            let mut st = self.state.lock().unwrap();
+            for k in &restored_keys {
+                st.pending_unmute.remove(k);
+            }
+            for m in muted {
+                if !restored_ids.contains(&m.id) {
+                    if let Some(k) = m.restore_key {
+                        if !restored_keys.contains(&k) {
+                            st.pending_unmute.insert(k);
+                        }
+                    }
+                }
+            }
+            if (!st.pending.is_empty() || !st.pending_unmute.is_empty()) && !st.watcher_running {
+                st.watcher_running = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_spawn {
+            Arc::clone(self).spawn_pending_watcher();
         }
     }
 
@@ -2313,7 +2427,7 @@ impl MediaDuckManager {
                     }
                 }
             }
-            if !st.pending.is_empty() && !st.watcher_running {
+            if (!st.pending.is_empty() || !st.pending_unmute.is_empty()) && !st.watcher_running {
                 st.watcher_running = true;
                 true
             } else {
@@ -2327,15 +2441,15 @@ impl MediaDuckManager {
     }
 
     fn try_restore_pending_live(&self) -> bool {
-        let snap = {
+        let (snap_vol, snap_mute) = {
             let st = self.state.lock().unwrap();
             if st.recording_active {
-                return !st.pending.is_empty();
+                return !st.pending.is_empty() || !st.pending_unmute.is_empty();
             }
-            if st.pending.is_empty() {
+            if st.pending.is_empty() && st.pending_unmute.is_empty() {
                 return false;
             }
-            st.pending.clone()
+            (st.pending.clone(), st.pending_unmute.clone())
         };
 
         let live = list_sink_inputs();
@@ -2343,8 +2457,8 @@ impl MediaDuckManager {
             return true;
         }
 
-        let mut resolved = Vec::new();
-        for (key, pend) in &snap {
+        let mut resolved_vol = Vec::new();
+        for (key, pend) in &snap_vol {
             let matching: Vec<&SinkInputInfo> = live
                 .iter()
                 .filter(|si| si.restore_key.as_deref() == Some(key.as_str()))
@@ -2356,15 +2470,34 @@ impl MediaDuckManager {
                             set_sink_input_volume(&si.id, &pend.orig_vols, si.raw_volumes.len());
                     }
                 }
-                resolved.push(key.clone());
+                resolved_vol.push(key.clone());
+            }
+        }
+
+        let mut resolved_mute = Vec::new();
+        for key in &snap_mute {
+            let matching: Vec<&SinkInputInfo> = live
+                .iter()
+                .filter(|si| si.restore_key.as_deref() == Some(key.as_str()))
+                .collect();
+            if !matching.is_empty() {
+                for si in matching {
+                    if si.muted {
+                        let _ = set_sink_input_mute(&si.id, false);
+                    }
+                }
+                resolved_mute.push(key.clone());
             }
         }
 
         let mut st = self.state.lock().unwrap();
-        for k in resolved {
+        for k in resolved_vol {
             st.pending.remove(&k);
         }
-        !st.pending.is_empty()
+        for k in resolved_mute {
+            st.pending_unmute.remove(&k);
+        }
+        !st.pending.is_empty() || !st.pending_unmute.is_empty()
     }
 
     fn spawn_pending_watcher(self: Arc<Self>) {
@@ -2402,8 +2535,11 @@ impl MediaDuckManager {
                         if !self.try_restore_pending_live() {
                             break;
                         }
-                    } else if self.state.lock().unwrap().pending.is_empty() {
-                        break;
+                    } else {
+                        let st = self.state.lock().unwrap();
+                        if st.pending.is_empty() && st.pending_unmute.is_empty() {
+                            break;
+                        }
                     }
                 }
             }

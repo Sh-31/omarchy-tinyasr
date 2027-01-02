@@ -237,34 +237,41 @@ fn run_atspi_helper(mode: &str, payload: &str, timeout: Duration) -> Option<Stri
         let _ = stdin.write_all(payload.as_bytes());
         let _ = stdin.flush();
     }
+    // Drain stdout concurrently on a bounded reader thread so large payloads cannot block the
+    // child on a full pipe buffer before try_wait() observes exit.
+    let stdout_handle = child.stdout.take().map(|stdout| {
+        thread::spawn(move || {
+            let mut out = Vec::new();
+            let _ = stdout.take(512 * 1024).read_to_end(&mut out);
+            out
+        })
+    });
     let start = Instant::now();
-    loop {
+    let ok = loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                if !status.success() {
-                    return None;
-                }
-                let mut out = Vec::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(512 * 1024).read_to_end(&mut out);
-                }
-                return String::from_utf8(out).ok();
-            }
+            Ok(Some(status)) => break status.success(),
             Ok(None) => {
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    return None;
+                    break false;
                 }
                 thread::sleep(Duration::from_millis(12));
             }
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break false;
             }
         }
+    };
+    let out = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    if !ok {
+        return None;
     }
+    String::from_utf8(out).ok()
 }
 
 fn extract_json_bool_field(json: &str, key: &str) -> Option<bool> {
@@ -847,16 +854,29 @@ pub fn save_failed_wav(dir: &Path, ts: u64, pcm: &[f32]) -> Option<String> {
 }
 
 pub fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
-    let meta = fs::symlink_metadata(path)
+    // Single open with O_NOFOLLOW + metadata on the open fd + bounded read eliminates TOCTOU.
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::LINUX_O_NOFOLLOW)
+        .open(path)
+        .map_err(|e| format!("cannot open {} (symlinks refused): {e}", path.display()))?;
+    let meta = f
+        .metadata()
         .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+    if !meta.file_type().is_file() {
         return Err(format!("refusing non-regular file {}", path.display()));
     }
     let max_bytes = (MAX_RECORDING_SAMPLES * 2 + 44) as u64;
     if meta.len() > max_bytes {
         return Err("failed audio file exceeds maximum size".to_string());
     }
-    let bytes = fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut bytes = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err("failed audio file exceeds maximum size".to_string());
+    }
     decode_wav_16k_mono_bytes(&bytes)
 }
 
@@ -1011,21 +1031,49 @@ pub fn wireplumber_keep_ready_path() -> PathBuf {
 
 pub fn set_keep_mic_ready(enable: bool) -> Result<String, String> {
     let path = wireplumber_keep_ready_path();
-    if enable {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    if let Some(parent) = path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent) {
+            if meta.file_type().is_symlink() {
+                return Err(format!("refusing symlink directory {}", parent.display()));
+            }
         }
+    }
+    if let Ok(meta) = fs::symlink_metadata(&path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing symlink target {}", path.display()));
+        }
+    }
+    if enable {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("invalid path {}", path.display()))?;
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        let tmp_name = format!(
+            ".tinyasr-keep-inputs-ready.{}.{}.tmp",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let tmp_path = parent.join(tmp_name);
         let mut f = OpenOptions::new()
             .write(true)
-            .create(true)
-            .truncate(true)
+            .create_new(true)
             .mode(0o644)
-            .open(&path)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        f.write_all(KEEP_READY_CONF.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    } else if path.exists() {
+            .open(&tmp_path)
+            .map_err(|e| format!("cannot create temp file {}: {e}", tmp_path.display()))?;
+        if let Err(e) = f.write_all(KEEP_READY_CONF.as_bytes()).and_then(|_| f.flush()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("cannot write {}: {e}", tmp_path.display()));
+        }
+        drop(f);
+        fs::rename(&tmp_path, &path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("cannot replace {}: {e}", path.display())
+        })?;
+    } else if fs::symlink_metadata(&path).is_ok() {
         fs::remove_file(&path).map_err(|e| format!("cannot remove {}: {e}", path.display()))?;
     }
     let status = Command::new("systemctl")
@@ -1126,19 +1174,29 @@ pub fn run_doctor(self_check: bool) -> Result<(), String> {
         }
     }
 
-    // 7. Self-check: synthesize a 1 s tone WAV and run it through the daemon
+    // 7. Self-check: synthesize a 1 s tone WAV inside the user-private runtime dir (never /tmp)
     if self_check {
-        let tmp = env::temp_dir().join(format!("tinyasr-selfcheck-{}.wav", std::process::id()));
+        let sc_path = crate::runtime_dir().join(format!(
+            "tinyasr-selfcheck-{}-{}.wav",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
         let tone: Vec<f32> = (0..16000)
             .map(|i| (2.0 * PI * 440.0 * i as f32 / 16000.0).sin() * 0.15)
             .collect();
         let bytes = encode_wav_16k_mono(&tone);
-        if fs::write(&tmp, &bytes).is_ok() {
-            match crate::send_command(&format!("transcribe - {}", tmp.display())) {
-                Ok(resp) => report("OK", "self_check", resp.trim()),
-                Err(e) => report("ERR", "self_check", &e),
+        match write_private_file_atomic(&sc_path, &bytes) {
+            Ok(()) => {
+                match crate::send_command(&format!("transcribe - {}", sc_path.display())) {
+                    Ok(resp) => report("OK", "self_check", resp.trim()),
+                    Err(e) => report("ERR", "self_check", &e),
+                }
+                let _ = fs::remove_file(&sc_path);
             }
-            let _ = fs::remove_file(&tmp);
+            Err(e) => report("ERR", "self_check", &e),
         }
     }
 
@@ -1334,5 +1392,20 @@ mod tests {
         assert!(!is_valid_failed_audio_name("../evil.wav"));
         assert!(!is_valid_failed_audio_name("abc.wav"));
         assert!(!is_valid_failed_audio_name("123.mp3"));
+    }
+
+    #[test]
+    fn read_wav_16k_mono_refuses_symlink() {
+        let dir = crate::runtime_dir().join(format!("tinyasr-wav-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.wav");
+        let link = dir.join("link.wav");
+        let bytes = encode_wav_16k_mono(&[0.0, 0.25, -0.25]);
+        fs::write(&real, &bytes).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(read_wav_16k_mono(&real).is_ok());
+        assert!(read_wav_16k_mono(&link).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
