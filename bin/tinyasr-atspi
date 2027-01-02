@@ -1,0 +1,453 @@
+#!/usr/bin/python3
+"""Bounded AT-SPI helper for TinyASR Dictation.
+
+Subcommands (always reads one JSON object from stdin, never transcripts in argv):
+  cursor       {"pid": int}
+  confirm      {"pid": int, "pasted": str, "chars_before": int|null}
+  watch-edits  {"pid": int, "address": str, "pasted": str, "timeout_s": int}
+
+Strictly refuses to read PASSWORD_TEXT fields and exits gracefully when the
+accessibility bus or PyGObject AT-SPI bindings are unavailable.
+"""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import unicodedata
+
+MAX_STDIN_BYTES = 1024 * 1024
+OBJECT_CHAR = "\ufffc"
+
+
+def out(obj):
+    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def read_req():
+    raw = sys.stdin.buffer.read(MAX_STDIN_BYTES + 1)
+    if len(raw) > MAX_STDIN_BYTES:
+        return None
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return None
+    data = json.loads(text)
+    return data if isinstance(data, dict) else None
+
+
+def a11y_bus_reachable():
+    if os.environ.get("AT_SPI_BUS_ADDRESS"):
+        return True
+    try:
+        from gi.repository import Gio, GLib
+
+        bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        reply = bus.call_sync(
+            "org.a11y.Bus",
+            "/org/a11y/bus",
+            "org.a11y.Bus",
+            "GetAddress",
+            None,
+            GLib.VariantType.new("(s)"),
+            Gio.DBusCallFlags.NONE,
+            150,
+            None,
+        )
+        addr = reply.unpack()[0]
+        return bool(addr)
+    except Exception:
+        return False
+
+
+def init_atspi(timeout_ms):
+    if not a11y_bus_reachable():
+        return None
+    try:
+        import gi
+
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+
+        Atspi.init()
+        Atspi.set_timeout(timeout_ms, timeout_ms)
+        return Atspi
+    except Exception:
+        return None
+
+
+def descendant_pids(root_pid):
+    target = int(root_pid)
+    found = {target}
+    children = {}
+    try:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                    stat = f.read()
+                rparen = stat.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                if len(fields) >= 2:
+                    ppid = int(fields[1])
+                    children.setdefault(ppid, []).append(pid)
+            except OSError:
+                continue
+    except OSError:
+        pass
+    stack = [target]
+    while stack:
+        for child in children.get(stack.pop(), ()):
+            if child not in found:
+                found.add(child)
+                stack.append(child)
+    return found
+
+
+def find_focused_nodes(Atspi, root_pid, deadline, node_limit=800):
+    """Returns (exposes_ui, editable_nodes, non_editable_focused, private_focused)."""
+    pids = descendant_pids(root_pid)
+    exposes = False
+    editable = []
+    other = False
+    private = False
+    menus = (Atspi.Role.MENU_BAR, Atspi.Role.MENU)
+
+    try:
+        desktop = Atspi.get_desktop(0)
+        app_count = desktop.get_child_count()
+    except Exception:
+        return False, [], False, False
+
+    for i in range(app_count):
+        if time.monotonic() >= deadline:
+            break
+        try:
+            app = desktop.get_child_at_index(i)
+            if app is None or app.get_process_id() not in pids:
+                continue
+            if app.get_child_count() > 0:
+                exposes = True
+        except Exception:
+            continue
+
+        windows = []
+        try:
+            for j in range(min(app.get_child_count(), 50)):
+                ch = app.get_child_at_index(j)
+                if ch is not None and ch.get_state_set().contains(Atspi.StateType.ACTIVE):
+                    windows.append(ch)
+        except Exception:
+            windows = []
+
+        pending = windows or [app]
+        seen = 0
+        while pending and seen < node_limit and time.monotonic() < deadline:
+            try:
+                node = pending.pop()
+                seen += 1
+                role = node.get_role()
+                if role in menus:
+                    continue
+                state = node.get_state_set()
+                if state.contains(Atspi.StateType.FOCUSED) and node is not app:
+                    if role == Atspi.Role.PASSWORD_TEXT:
+                        private = True
+                        return exposes, [], other, True
+                    if state.contains(Atspi.StateType.EDITABLE) and node.is_text():
+                        editable.append(node)
+                    else:
+                        other = True
+                count = min(node.get_child_count(), 200)
+                for j in range(count):
+                    pending.append(node.get_child_at_index(j))
+            except Exception:
+                continue
+
+    return exposes, editable, other, private
+
+
+def own_text(Atspi, node, max_chars=65536):
+    try:
+        t = node.get_text_iface()
+        n = t.get_character_count()
+        if n < 0 or n > max_chars:
+            return None
+        return Atspi.Text.get_text(t, 0, n)
+    except Exception:
+        return None
+
+
+def read_node_text(Atspi, node, deadline):
+    """Reads text from plain fields or Chromium/Electron rich editors with \\ufffc children."""
+    text = own_text(Atspi, node)
+    if text is None:
+        return None, False
+    if OBJECT_CHAR not in text:
+        return text, True
+    parts = []
+    pending = [node]
+    seen = 0
+    size = 0
+    cut = False
+    sub_deadline = min(deadline, time.monotonic() + 0.1)
+    while pending and seen < 1000 and size <= 65536:
+        if time.monotonic() > sub_deadline:
+            cut = True
+            break
+        try:
+            cur = pending.pop(0)
+            seen += 1
+            ctext = own_text(Atspi, cur)
+            if ctext is None:
+                cut = True
+                continue
+            if OBJECT_CHAR not in ctext:
+                parts.append(ctext)
+                size += len(ctext)
+            else:
+                # Preserve non-placeholder spans from parent, inspect children for embedded lines.
+                plain = ctext.replace(OBJECT_CHAR, "")
+                if plain:
+                    parts.append(plain)
+                    size += len(plain)
+                for j in range(min(cur.get_child_count(), 200)):
+                    pending.append(cur.get_child_at_index(j))
+        except Exception:
+            cut = True
+    if pending:
+        cut = True
+    return "\n".join(parts), not cut
+
+
+def normalize(s):
+    s = unicodedata.normalize("NFKC", s or "")
+    s = s.replace("\u2018", "'").replace("\u2019", "'")
+    s = s.replace("\u201c", '"').replace("\u201d", '"')
+    s = s.replace("\u2013", "-").replace("\u2014", "-")
+    return re.sub(r"\s+", " ", s).strip().lower()
+
+
+def cmd_cursor(req):
+    Atspi = init_atspi(80)
+    if Atspi is None:
+        return out({"ok": False})
+    pid = req.get("pid")
+    if not isinstance(pid, int) or pid <= 0:
+        return out({"ok": False})
+    deadline = time.monotonic() + 0.2
+    _exposes, editable, _other, private = find_focused_nodes(Atspi, pid, deadline)
+    if private:
+        return out({"ok": False, "private": True})
+    if not editable:
+        return out({"ok": False})
+
+    # Prefer ENTRY / TEXT roles when multiple nodes report FOCUSED.
+    best = None
+    for node in editable:
+        try:
+            role = node.get_role()
+            score = 1 if role in (Atspi.Role.ENTRY, Atspi.Role.TEXT) else 0
+            if best is None or score > best[0]:
+                best = (score, node)
+        except Exception:
+            continue
+    if best is None:
+        return out({"ok": False})
+
+    node = best[1]
+    try:
+        t = node.get_text_iface()
+        n = t.get_character_count()
+        offset = t.get_caret_offset()
+        if t.get_n_selections() > 0:
+            sel = Atspi.Text.get_selection(t, 0)
+            offset = min(sel.start_offset, sel.end_offset)
+        if offset < 0 or offset > n:
+            return out({"ok": False})
+        before = Atspi.Text.get_text(t, offset - 1, offset) if offset > 0 else None
+        after = Atspi.Text.get_text(t, offset, offset + 1) if offset < n else None
+        preceding = Atspi.Text.get_text(t, max(0, offset - 512), offset) if offset > 0 else ""
+        stripped = preceding.rstrip()
+        skipped = preceding[len(stripped) :]
+        return out(
+            {
+                "ok": True,
+                "before": before,
+                "after": after,
+                "last_non_ws": stripped[-1:] or None,
+                "has_newline": ("\n" in skipped) or ("\r" in skipped),
+                "chars": n,
+            }
+        )
+    except Exception:
+        return out({"ok": False})
+
+
+def cmd_confirm(req):
+    Atspi = init_atspi(100)
+    if Atspi is None:
+        return out({"status": "unknown"})
+    pid = req.get("pid")
+    pasted = req.get("pasted") or ""
+    chars_before = req.get("chars_before")
+    if not isinstance(pid, int) or pid <= 0 or not isinstance(pasted, str) or not pasted.strip():
+        return out({"status": "unknown"})
+
+    deadline = time.monotonic() + 0.25
+    exposes, editable, other, private = find_focused_nodes(Atspi, pid, deadline, node_limit=1000)
+    if private:
+        return out({"status": "unknown"})
+    if not editable:
+        if exposes and other:
+            return out({"status": "not_text"})
+        return out({"status": "unknown"})
+
+    needle = normalize(pasted)
+    saw_full = False
+    for node in editable:
+        if time.monotonic() >= deadline:
+            break
+        text, complete = read_node_text(Atspi, node, deadline)
+        if text is None:
+            continue
+        if needle and needle in normalize(text):
+            return out({"status": "landed"})
+        if isinstance(chars_before, int):
+            try:
+                cur_n = node.get_text_iface().get_character_count()
+                if cur_n - chars_before >= max(1, int(len(pasted.strip()) * 0.6)):
+                    return out({"status": "landed"})
+            except Exception:
+                pass
+        if complete:
+            saw_full = True
+
+    return out({"status": "missing" if saw_full else "unknown"})
+
+
+def hypr_matches_unlocked(address):
+    try:
+        locked_raw = subprocess.check_output(
+            ["hyprctl", "-j", "locked"], timeout=0.25, stderr=subprocess.DEVNULL
+        )
+        if json.loads(locked_raw).get("locked") is True:
+            return False
+        active_raw = subprocess.check_output(
+            ["hyprctl", "-j", "activewindow"], timeout=0.25, stderr=subprocess.DEVNULL
+        )
+        return json.loads(active_raw).get("address") == address
+    except Exception:
+        return False
+
+
+def cmd_watch_edits(req):
+    Atspi = init_atspi(120)
+    if Atspi is None:
+        return out({"edited": False})
+    pid = req.get("pid")
+    address = req.get("address") or ""
+    pasted = req.get("pasted") or ""
+    timeout_s = req.get("timeout_s", 12)
+    if not isinstance(pid, int) or pid <= 0 or not address or not isinstance(pasted, str):
+        return out({"edited": False})
+    timeout_s = max(1, min(int(timeout_s), 15))
+    needle = normalize(pasted)
+    if not needle:
+        return out({"edited": False})
+
+    end_time = time.monotonic() + timeout_s
+    target_node = None
+    initial_text = None
+    latest_text = None
+    last_change_at = None
+
+    # First locate the focused editable node containing the pasted text.
+    locate_deadline = min(end_time, time.monotonic() + 1.2)
+    while target_node is None and time.monotonic() < locate_deadline:
+        if not hypr_matches_unlocked(address):
+            return out({"edited": False})
+        _ex, editable, _ot, private = find_focused_nodes(Atspi, pid, min(end_time, time.monotonic() + 0.3))
+        if private:
+            return out({"edited": False})
+        for node in editable:
+            text, complete = read_node_text(Atspi, node, min(end_time, time.monotonic() + 0.25))
+            if text is not None and complete and needle in normalize(text):
+                target_node = node
+                initial_text = text
+                latest_text = text
+                break
+        if target_node is None:
+            time.sleep(0.25)
+
+    if target_node is None or initial_text is None:
+        return out({"edited": False})
+
+    # Poll every 0.5s until text changes and settles for 1.5s, focus leaves, or timeout hits.
+    while time.monotonic() < end_time:
+        time.sleep(0.5)
+        if not hypr_matches_unlocked(address):
+            break
+        try:
+            state = target_node.get_state_set()
+            if target_node.get_role() == Atspi.Role.PASSWORD_TEXT:
+                return out({"edited": False})
+            if not state.contains(Atspi.StateType.EDITABLE) or not state.contains(Atspi.StateType.FOCUSED):
+                break
+            text, complete = read_node_text(Atspi, target_node, min(end_time, time.monotonic() + 0.25))
+            if text is None or not complete:
+                break
+            if text != latest_text:
+                latest_text = text
+                last_change_at = time.monotonic()
+            elif latest_text != initial_text and last_change_at is not None:
+                if time.monotonic() - last_change_at >= 1.5:
+                    break
+        except Exception:
+            break
+
+    if latest_text is not None and latest_text != initial_text:
+        return out({"edited": True, "before_text": initial_text, "after_text": latest_text})
+    return out({"edited": False})
+
+
+def main():
+    if len(sys.argv) < 2:
+        out({"ok": False})
+        return
+    mode = sys.argv[1]
+    try:
+        req = read_req()
+        if req is None:
+            if mode == "confirm":
+                out({"status": "unknown"})
+            elif mode == "watch-edits":
+                out({"edited": False})
+            else:
+                out({"ok": False})
+            return
+        if mode == "cursor":
+            cmd_cursor(req)
+        elif mode == "confirm":
+            cmd_confirm(req)
+        elif mode == "watch-edits":
+            cmd_watch_edits(req)
+        else:
+            out({"ok": False})
+    except Exception:
+        if mode == "confirm":
+            out({"status": "unknown"})
+        elif mode == "watch-edits":
+            out({"edited": False})
+        else:
+            out({"ok": False})
+
+
+if __name__ == "__main__":
+    main()

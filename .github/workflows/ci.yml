@@ -43,7 +43,7 @@ jobs:
       - name: Syntax check scripts
         run: |
           bash -n install.sh uninstall.sh bin/omarchy-dictation-tinyasr bin/tinyasr-dictation-switch
-          python3 -m py_compile bin/tinyasr-tray
+          python3 -m py_compile bin/tinyasr-tray bin/tinyasr-atspi
 
       - name: Rust unit tests and release check
         uses: dtolnay/rust-toolchain@stable

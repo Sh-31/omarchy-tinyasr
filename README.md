@@ -23,11 +23,14 @@ Dictate privately in **75 languages** (including English, Russian, Ukrainian, Ar
   - Push-to-talk (`start`/`stop`) and toggle (`toggle`) modes, plus instant `cancel`.
   - **Beam Search (1–8, default 4)** for high-accuracy recognition or Beam 1 for lowest latency.
   - **Automatic Language Detection (LID)** across all installed packs, or lock to any specific language/dialect.
-  - **Auto-paste** into the active Wayland window (`wtype`/`ydotool`) with **safe clipboard restore** (preserves text and PNG images).
-  - **Media Ducking** while recording (automatically lowers PipeWire/PulseAudio playback volume and restores it on stop).
-  - **Synthesized Soft Chimes** for start, stop, and cancel (zero bundled audio files).
-  - **Vocabulary Hotwords & Find-and-Replace Rules** (UTF-8 safe, e.g., `omarchy` → `Omarchy`).
-  - **Searchable Dictation History** with one-click copy (preserves multi-line text) and **PipeWire Microphone Picker**.
+  - **Auto-paste** into the active Wayland window (`hyprctl dispatch o.universal_paste` with per-app shortcuts like `Shift+Insert` for `emacs`/`neovide`/`gvim`/`xterm`) with **AT-SPI paste confirmation**, **cursor-aware spacing & mid-sentence casing**, and **safe clipboard restore** (preserves text and PNG images; keeps dictated text on the clipboard if paste isn't confirmed).
+  - **Flexible Media Control** while recording: `Duck` (exact per-channel PipeWire volume + 3-layer restore), `Pause` (MPRIS D-Bus pause/resume — zero volume changes), `Mute`, or `Off`.
+  - **Synthesized Chimes** (`Simple`, `Classic`, `Mechanical`, `Off`) with adjustable volume (`0–100`) and preview — zero bundled audio files.
+  - **Smart Vocabulary & Auto-Learn**: Ships with starter Linux/Omarchy terms, supports pronunciation aliases (`vocab pronounce`), scans local apps/projects/history for suggestions (`vocab suggest`), and optionally watches AT-SPI fields after paste to auto-learn small word corrections you fix manually (skipping password fields).
+  - **Smart Microphone Management**: Flags Bluetooth headset mics that trigger A2DP→HFP profile switches (`[BT·HFP]`), supports favorites/ignored mics, one-shot `start --device NAME`, and optional WirePlumber `keep-ready` for slow-waking ALSA mics.
+  - **Failed-Dictation Audio Recovery & Stats**: Keeps private WAV audio of failed dictations for one-click `Retry`, plus persistent dictation count, word count, and daily streak.
+  - **Idle Auto-Unload & Zero-Clip Wake**: Optionally unloads models after N idle minutes (~10 MB RAM at rest) and starts capturing immediately while models reload in parallel on your next press.
+  - **Diagnostics & Scripting**: `tinyasr-dictate doctor --self-check`, `tinyasr-dictate read`, and `tinyasr-dictate stats`.
 
 ---
 
@@ -62,22 +65,18 @@ Ensure `~/.local/bin` is in your `PATH`.
 
 ### Push-to-Talk & Panel Hotkeys (Hyprland)
 
-`install.sh` never edits your Hyprland config automatically. Add whichever shortcuts you like to `~/.config/hypr/bindings.lua` (then run `hyprctl reload`):
+`install.sh` never edits your Hyprland config automatically. Add whichever shortcuts you like to `~/.config/hypr/bindings.lua` (Omarchy Lua syntax, then run `hyprctl reload`):
 
 ```lua
 -- Push-to-talk: hold F8 to speak, release to transcribe & paste
-bind  = ", F8, exec, ~/.local/bin/tinyasr-dictate start"
-bindr = ", F8, exec, ~/.local/bin/tinyasr-dictate stop"
+o.bind_hold("F8", "TinyASR push-to-talk (start)", "tinyasr-dictate start", "TinyASR push-to-talk (stop)", "tinyasr-dictate stop")
 
--- Cycle through installed languages
-bind  = "SUPER SHIFT, H, exec, ~/.local/bin/tinyasr-dictate lang cycle"
-
--- Toggle the floating TinyASR control panel
-bind  = "SUPER ALT, H, exec, quickshell ipc -p /usr/share/omarchy/shell call shell toggle io.github.sh-31.tinyasr ''"
+-- Toggle dictation or cycle through installed languages
+o.bind("SUPER + SHIFT + H", "TinyASR toggle dictation", "tinyasr-dictate toggle")
+o.bind("SUPER + ALT + H", "TinyASR cycle language", "tinyasr-dictate lang cycle")
 
 -- Optional: bind a mouse side button (e.g. Mouse5 = mouse:276) for push-to-talk
-bind  = ", mouse:276, exec, ~/.local/bin/tinyasr-dictate start"
-bindr = ", mouse:276, exec, ~/.local/bin/tinyasr-dictate stop"
+o.bind_hold("mouse:276", "TinyASR mouse push-to-talk (start)", "tinyasr-dictate start", "TinyASR mouse push-to-talk (stop)", "tinyasr-dictate stop")
 ```
 
 ### Bar Widget vs. Tray Drawer
@@ -120,14 +119,36 @@ tinyasr-dictate set glow_color aurora       # aurora | theme | ocean | emerald |
 tinyasr-dictate set beam 4                  # 1..8 (default: 4)
 tinyasr-dictate set live_preview true       # true | false
 tinyasr-dictate set sounds true             # true | false
-tinyasr-dictate set duck true               # true | false
+tinyasr-dictate set sound_style simple      # simple | classic | mechanical | off
+tinyasr-dictate set sound_volume 100        # 0..100
+tinyasr-dictate set playback_mode duck      # duck | pause | mute | keep
+tinyasr-dictate set duck true               # backward-compatible alias for playback_mode
 tinyasr-dictate set auto_paste true         # true | false
+tinyasr-dictate set smart_spacing true      # cursor-aware spacing & mid-sentence casing
+tinyasr-dictate set confirm_paste true      # confirm paste via AT-SPI before clipboard restore
+tinyasr-dictate set auto_learn true         # learn small post-paste edits to vocabulary
+tinyasr-dictate set auto_unload_min 0       # 0 = off, or 1..120 idle minutes
 tinyasr-dictate set restore_clipboard true  # true | false
 tinyasr-dictate set history_enabled true    # true | false
 
-# Vocabulary & replacements
+# Vocabulary, pronunciation aliases & local suggestions
 tinyasr-dictate vocab add "Omarchy"
+tinyasr-dictate vocab pronounce "TinyASR" "TanySAR, tiny asr"
+tinyasr-dictate vocab suggest
 tinyasr-dictate replace add "quickshell" "Quickshell"
+
+# Microphones, chimes, memory, history & diagnostics
+tinyasr-dictate mic favorite alsa_input.pci-0000_00_1f.3.analog-stereo
+tinyasr-dictate mic ignore bluez_input.XX:XX:XX:XX:XX:XX
+tinyasr-dictate mic keep-ready on           # optional ALSA suspend prevention
+tinyasr-dictate start --device NAME         # one-shot microphone override
+tinyasr-dictate sound preview start         # start | stop | cancel
+tinyasr-dictate unload                      # free model RAM now (reloads cleanly on press)
+tinyasr-dictate load                        # warm models manually
+tinyasr-dictate read                        # print last dictation to stdout
+tinyasr-dictate stats                       # persistent usage & streak stats (JSON)
+tinyasr-dictate history retry 0             # retry a failed dictation from saved audio
+tinyasr-dictate doctor --self-check         # verify daemon, tools, SHA-256 models, AT-SPI & mics
 ```
 
 ### Bar Widget Schema Option
@@ -137,7 +158,7 @@ When placed on the Omarchy bar, the widget exposes one setting in `shell.json`:
 
 ### Storage Paths (XDG Compliant)
 
-- **Settings & History**: `~/.config/tinyasr-dictate/` (`settings.json`, `history.jsonl`)
+- **Settings & History**: `~/.config/tinyasr-dictate/` (`state.txt`, `hotwords.txt`, `replacements.tsv`), `~/.local/share/tinyasr-dictate/` (`history.jsonl`, `stats.txt`, `failed/`)
 - **Models**: `~/.local/share/tinyasr-dictate/models/` (override with `TINYASR_MODELS_DIR`)
 - **IPC Socket**: `$XDG_RUNTIME_DIR/tinyasr-dictate.sock`
 
@@ -161,7 +182,9 @@ tinyasr-dictation-switch status         # Check active backend & services
   - `wl-clipboard` (`wl-copy`, `wl-paste`) for clipboard copy and restore
   - `curl` and `gzip` for verified model downloads and bounded in-memory decompression
 - **Runtime (optional)**:
-  - `hyprctl` (`o.universal_paste` on Omarchy/Hyprland) for auto-pasting into the active Wayland window
+  - `hyprctl` (`o.universal_paste` on Omarchy/Hyprland, plus per-app shortcuts) for auto-pasting into the active Wayland window
+  - `busctl` (systemd) for optional MPRIS `pause` playback mode
+  - `python3` + PyGObject `Atspi` (`tinyasr-atspi`) for optional cursor-aware spacing, paste confirmation, and post-paste auto-learning (strictly skips password fields)
   - `ffmpeg` if using the CLI `tinyasr-dictate transcribe <audio_file>` command
   - `python-pyqt6` for the optional `tinyasr-tray` StatusNotifierItem drawer icon
   - `libnotify` (`notify-send`) for backend switch and mic disconnect notifications

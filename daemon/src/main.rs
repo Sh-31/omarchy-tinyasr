@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::env;
-use std::f32::consts::PI;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
@@ -14,6 +13,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use tinyasr::{Event, Models, Options, Session, Transcription, Word};
+
+mod extras;
 
 // Immutable Hugging Face commit for TelegramMessenger/TinyASR models (never a mutable branch).
 const HF_MODELS_COMMIT: &str = "0b8ad96c026b90e3d47e20fa2b3d7b0c87a68239";
@@ -1261,33 +1262,16 @@ fn write_wav_16k(path: &Path, samples: &[f32]) {
     let _ = write_private_file_atomic(path, &buf);
 }
 
-fn synth_chime(notes: &[(f32, f32, f32)]) -> Vec<f32> {
-    let sr = 16000.0f32;
-    let mut out = Vec::new();
-    for &(freq, dur_s, gain) in notes {
-        let len = (sr * dur_s) as usize;
-        for i in 0..len {
-            let t = i as f32 / sr;
-            let attack = (t / 0.008).min(1.0);
-            let decay = ((dur_s - t) / (dur_s * 0.75)).clamp(0.0, 1.0).powf(1.6);
-            let env = attack * decay;
-            let s = (2.0 * PI * freq * t).sin() * 0.8 + (2.0 * PI * freq * 2.0 * t).sin() * 0.2;
-            out.push(s * env * gain);
-        }
-    }
-    out
-}
-
-fn ensure_sounds() -> SoundFiles {
+fn ensure_sounds(style: &str, volume: u8) -> SoundFiles {
     let dir = runtime_dir().join("tinyasr-sounds");
     let _ = ensure_private_dir(&dir);
     let start = dir.join("start.wav");
     let stop = dir.join("stop.wav");
     let cancel = dir.join("cancel.wav");
 
-    write_wav_16k(&start, &synth_chime(&[(523.25, 0.045, 0.22), (783.99, 0.070, 0.24)]));
-    write_wav_16k(&stop, &synth_chime(&[(698.46, 0.045, 0.20), (523.25, 0.080, 0.20)]));
-    write_wav_16k(&cancel, &synth_chime(&[(330.0, 0.048, 0.20), (246.94, 0.062, 0.18)]));
+    write_wav_16k(&start, &extras::synth_chime_styled(style, volume, "start"));
+    write_wav_16k(&stop, &extras::synth_chime_styled(style, volume, "stop"));
+    write_wav_16k(&cancel, &extras::synth_chime_styled(style, volume, "cancel"));
 
     SoundFiles { start, stop, cancel }
 }
@@ -1308,15 +1292,24 @@ struct ConfigState {
     lang: String,
     ar_dialect: String,
     beam: usize,
-    indicator: String,  // "both" | "pill" | "edgeGlow" | "off"
-    glow_color: String, // "aurora" | "theme" | "ocean" | "emerald" | "violet" | "amber"
+    indicator: String,     // "both" | "pill" | "edgeGlow" | "off"
+    glow_color: String,    // "aurora" | "theme" | "ocean" | "emerald" | "violet" | "amber"
     live_preview: bool,
     sounds: bool,
-    duck: bool,
+    sound_style: String,   // "simple" | "classic" | "mechanical" | "off"
+    sound_volume: u8,      // 0..=100
+    duck: bool,            // kept in sync with playback_mode == "duck" for backward compatibility
+    playback_mode: String, // "duck" | "pause" | "mute" | "keep"
     auto_paste: bool,
+    smart_spacing: bool,
+    confirm_paste: bool,
+    auto_learn: bool,
     restore_clipboard: bool,
     history_enabled: bool,
+    auto_unload_min: u32,  // 0 = disabled, otherwise idle minutes before unloading models
     mic: String,
+    favorite_mics: Vec<String>,
+    ignored_mics: Vec<String>,
 }
 
 impl Default for ConfigState {
@@ -1329,11 +1322,20 @@ impl Default for ConfigState {
             glow_color: "aurora".to_string(),
             live_preview: true,
             sounds: true,
+            sound_style: "simple".to_string(),
+            sound_volume: 100,
             duck: true,
+            playback_mode: "duck".to_string(),
             auto_paste: true,
+            smart_spacing: true,
+            confirm_paste: true,
+            auto_learn: true,
             restore_clipboard: true,
             history_enabled: true,
+            auto_unload_min: 0,
             mic: "@DEFAULT_SOURCE@".to_string(),
+            favorite_mics: Vec::new(),
+            ignored_mics: Vec::new(),
         }
     }
 }
@@ -1346,6 +1348,14 @@ fn parse_bool(v: &str) -> Option<bool> {
     }
 }
 
+fn parse_mic_list(v: &str) -> Vec<String> {
+    v.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && is_valid_mic_name(s))
+        .map(String::from)
+        .collect()
+}
+
 impl ConfigState {
     fn path() -> PathBuf {
         config_dir().join("state.txt")
@@ -1353,6 +1363,7 @@ impl ConfigState {
 
     fn load() -> Self {
         let mut s = Self::default();
+        let mut saw_playback_mode = false;
         if let Ok(content) = fs::read_to_string(Self::path()) {
             for line in content.lines() {
                 if let Some((k, v)) = line.split_once('=') {
@@ -1388,14 +1399,45 @@ impl ConfigState {
                                 s.sounds = b;
                             }
                         }
+                        "sound_style"
+                            if matches!(v, "simple" | "classic" | "mechanical" | "off") =>
+                        {
+                            s.sound_style = v.to_string();
+                        }
+                        "sound_volume" => {
+                            if let Ok(vol) = v.parse::<u8>() {
+                                s.sound_volume = vol.min(100);
+                            }
+                        }
                         "duck" => {
                             if let Some(b) = parse_bool(v) {
                                 s.duck = b;
                             }
                         }
+                        "playback_mode"
+                            if matches!(v, "duck" | "pause" | "mute" | "keep") =>
+                        {
+                            s.playback_mode = v.to_string();
+                            saw_playback_mode = true;
+                        }
                         "auto_paste" => {
                             if let Some(b) = parse_bool(v) {
                                 s.auto_paste = b;
+                            }
+                        }
+                        "smart_spacing" => {
+                            if let Some(b) = parse_bool(v) {
+                                s.smart_spacing = b;
+                            }
+                        }
+                        "confirm_paste" => {
+                            if let Some(b) = parse_bool(v) {
+                                s.confirm_paste = b;
+                            }
+                        }
+                        "auto_learn" => {
+                            if let Some(b) = parse_bool(v) {
+                                s.auto_learn = b;
                             }
                         }
                         "restore_clipboard" => {
@@ -1408,18 +1450,30 @@ impl ConfigState {
                                 s.history_enabled = b;
                             }
                         }
+                        "auto_unload_min" => {
+                            if let Ok(m) = v.parse::<u32>() {
+                                s.auto_unload_min = m.min(120);
+                            }
+                        }
                         "mic" if is_valid_mic_name(v) => s.mic = v.to_string(),
+                        "favorite_mics" => s.favorite_mics = parse_mic_list(v),
+                        "ignored_mics" => s.ignored_mics = parse_mic_list(v),
                         _ => {}
                     }
                 }
             }
+        }
+        if !saw_playback_mode {
+            s.playback_mode = if s.duck { "duck" } else { "keep" }.to_string();
+        } else {
+            s.duck = s.playback_mode == "duck";
         }
         s
     }
 
     fn save(&self) {
         let body = format!(
-            "lang={}\nar_dialect={}\nbeam={}\nindicator={}\nglow_color={}\nlive_preview={}\nsounds={}\nduck={}\nauto_paste={}\nrestore_clipboard={}\nhistory_enabled={}\nmic={}\n",
+            "lang={}\nar_dialect={}\nbeam={}\nindicator={}\nglow_color={}\nlive_preview={}\nsounds={}\nsound_style={}\nsound_volume={}\nduck={}\nplayback_mode={}\nauto_paste={}\nsmart_spacing={}\nconfirm_paste={}\nauto_learn={}\nrestore_clipboard={}\nhistory_enabled={}\nauto_unload_min={}\nmic={}\nfavorite_mics={}\nignored_mics={}\n",
             self.lang,
             self.ar_dialect,
             self.beam,
@@ -1427,13 +1481,26 @@ impl ConfigState {
             self.glow_color,
             self.live_preview,
             self.sounds,
+            self.sound_style,
+            self.sound_volume,
             self.duck,
+            self.playback_mode,
             self.auto_paste,
+            self.smart_spacing,
+            self.confirm_paste,
+            self.auto_learn,
             self.restore_clipboard,
             self.history_enabled,
-            self.mic
+            self.auto_unload_min,
+            self.mic,
+            self.favorite_mics.join(","),
+            self.ignored_mics.join(",")
         );
         let _ = write_private_file_atomic(&Self::path(), body.as_bytes());
+    }
+
+    fn sounds_active(&self) -> bool {
+        self.sounds && self.sound_style != "off" && self.sound_volume > 0
     }
 
     fn preferred_variants(&self) -> HashMap<String, String> {
@@ -1445,8 +1512,25 @@ impl ConfigState {
 
 // ---------- Vocabulary, Replacements & History ----------
 
+const STARTER_HOTWORDS: &[&str] = &[
+    "TinyASR",
+    "Omarchy",
+    "Hyprland",
+    "Wayland",
+    "PipeWire",
+    "WirePlumber",
+    "pacman",
+    "Quickshell",
+];
+
 fn load_hotwords() -> Vec<String> {
-    match fs::read_to_string(hotwords_path()) {
+    let path = hotwords_path();
+    if !path.exists() {
+        let starter: Vec<String> = STARTER_HOTWORDS.iter().map(|s| (*s).to_string()).collect();
+        save_hotwords(&starter);
+        return starter;
+    }
+    match fs::read_to_string(path) {
         Ok(s) => s
             .lines()
             .map(str::trim)
@@ -1563,6 +1647,59 @@ fn append_history(lang: &str, dur_s: f32, ms: u128, text: &str) {
     }
     let content = lines.join("\n") + "\n";
     let _ = write_private_file_atomic(&hpath, content.as_bytes());
+}
+
+fn append_failed_history(ts: u64, dur_s: f32, error: &str, audio_file: &str) {
+    let _ = ensure_private_dir(&data_dir());
+    let line = format!(
+        "{{\"ts\":{},\"lang\":\"\",\"dur\":{:.2},\"ms\":0,\"text\":\"\",\"failed\":true,\"error\":\"{}\",\"audio\":\"{}\"}}",
+        ts,
+        dur_s,
+        json_escape(error),
+        json_escape(audio_file)
+    );
+    let hpath = history_path();
+    let mut lines: Vec<String> = fs::read_to_string(&hpath)
+        .ok()
+        .map(|all| all.lines().map(String::from).collect())
+        .unwrap_or_default();
+    lines.push(line);
+    if lines.len() > 60 {
+        let drop_n = lines.len() - 60;
+        lines.drain(..drop_n);
+    }
+    let content = lines.join("\n") + "\n";
+    let _ = write_private_file_atomic(&hpath, content.as_bytes());
+}
+
+fn read_history_raw_line(index: usize) -> Option<String> {
+    let all = fs::read_to_string(history_path()).ok()?;
+    all.lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .rev()
+        .nth(index)
+        .map(String::from)
+}
+
+fn replace_history_entry(index: usize, new_line: &str) -> bool {
+    let hpath = history_path();
+    let Ok(all) = fs::read_to_string(&hpath) else {
+        return false;
+    };
+    let mut lines: Vec<String> = all
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with('{') && l.ends_with('}'))
+        .map(String::from)
+        .collect();
+    if index >= lines.len() {
+        return false;
+    }
+    let target = lines.len() - 1 - index;
+    lines[target] = new_line.to_string();
+    let content = lines.join("\n") + "\n";
+    write_private_file_atomic(&hpath, content.as_bytes()).is_ok()
 }
 
 fn read_history_json(limit: usize) -> String {
@@ -1943,6 +2080,27 @@ fn set_sink_input_volume(id: &str, target_vols: &[u32], current_channels: usize)
         .is_ok_and(|s| s.success())
 }
 
+fn set_sink_input_mute(id: &str, muted: bool) -> bool {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["set-sink-input-mute", id, if muted { "1" } else { "0" }])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+enum PlaybackAction {
+    None,
+    Ducked(Vec<DuckedStream>),
+    Paused(Vec<String>),
+    Muted(Vec<String>),
+}
+
 struct MediaDuckState {
     recording_active: bool,
     pending: HashMap<String, PendingRestore>,
@@ -1961,6 +2119,52 @@ impl MediaDuckManager {
                 pending: HashMap::new(),
                 watcher_running: false,
             }),
+        }
+    }
+
+    fn apply_mode(self: &Arc<Self>, mode: &str) -> PlaybackAction {
+        match mode {
+            "duck" => PlaybackAction::Ducked(self.duck()),
+            "pause" => PlaybackAction::Paused(extras::MprisController::pause_playing()),
+            "mute" => PlaybackAction::Muted(self.mute_active()),
+            _ => PlaybackAction::None,
+        }
+    }
+
+    fn restore_action(self: &Arc<Self>, action: PlaybackAction) {
+        match action {
+            PlaybackAction::None => {}
+            PlaybackAction::Ducked(d) => self.restore(d),
+            PlaybackAction::Paused(p) => extras::MprisController::resume_paused(p),
+            PlaybackAction::Muted(m) => self.unmute_streams(m),
+        }
+    }
+
+    fn mute_active(&self) -> Vec<String> {
+        let mut muted_ids = Vec::new();
+        for si in list_sink_inputs() {
+            if si.is_self || si.is_notification || si.corked || si.muted {
+                continue;
+            }
+            if set_sink_input_mute(&si.id, true) {
+                muted_ids.push(si.id);
+            }
+        }
+        muted_ids
+    }
+
+    fn unmute_streams(&self, ids: Vec<String>) {
+        if ids.is_empty() {
+            return;
+        }
+        let live: HashMap<String, SinkInputInfo> = list_sink_inputs()
+            .into_iter()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        for id in ids {
+            if live.get(&id).is_some_and(|si| si.muted) {
+                let _ = set_sink_input_mute(&id, false);
+            }
         }
     }
 
@@ -2231,8 +2435,11 @@ fn source_exists(name: &str) -> bool {
         .any(|l| l.split('\t').nth(1).is_some_and(|s| s == name))
 }
 
-fn list_mics_json() -> String {
-    let mut items = vec![r#"{"name":"@DEFAULT_SOURCE@","label":"System Default"}"#.to_string()];
+fn list_mics_json(favorites: &[String], ignored: &[String]) -> String {
+    let mut items = vec![
+        r#"{"name":"@DEFAULT_SOURCE@","label":"System Default","switches_profile":false,"favorite":false,"ignored":false,"state":"READY"}"#
+            .to_string(),
+    ];
     let Ok(out) = Command::new("pactl")
         .env("LC_ALL", "C")
         .args(["list", "sources"])
@@ -2248,26 +2455,39 @@ fn list_mics_json() -> String {
     let text = String::from_utf8_lossy(&out.stdout);
     let mut cur_name: Option<String> = None;
     let mut cur_desc: Option<String> = None;
+    let mut cur_state: Option<String> = None;
 
-    let flush = |name: &mut Option<String>, desc: &mut Option<String>, out_vec: &mut Vec<String>| {
+    let flush = |name: &mut Option<String>,
+                 desc: &mut Option<String>,
+                 state: &mut Option<String>,
+                 out_vec: &mut Vec<String>| {
         if let Some(n) = name.take() {
             let d = desc.take().unwrap_or_else(|| n.clone());
+            let st = state.take().unwrap_or_else(|| "UNKNOWN".to_string());
             if !n.ends_with(".monitor") && is_valid_mic_name(&n) {
+                let switches_profile = n.starts_with("bluez_input.") || n.contains("bluez");
+                let favorite = favorites.iter().any(|f| f == &n);
+                let is_ignored = ignored.iter().any(|ig| ig == &n);
                 out_vec.push(format!(
-                    "{{\"name\":\"{}\",\"label\":\"{}\"}}",
+                    "{{\"name\":\"{}\",\"label\":\"{}\",\"switches_profile\":{},\"favorite\":{},\"ignored\":{},\"state\":\"{}\"}}",
                     json_escape(&n),
-                    json_escape(&d)
+                    json_escape(&d),
+                    switches_profile,
+                    favorite,
+                    is_ignored,
+                    json_escape(&st)
                 ));
             }
         } else {
             *desc = None;
+            *state = None;
         }
     };
 
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with("Source #") {
-            flush(&mut cur_name, &mut cur_desc, &mut items);
+            flush(&mut cur_name, &mut cur_desc, &mut cur_state, &mut items);
         } else if let Some(rest) = trimmed.strip_prefix("Name:") {
             if cur_name.is_none() {
                 cur_name = Some(rest.trim().to_string());
@@ -2276,10 +2496,31 @@ fn list_mics_json() -> String {
             if cur_desc.is_none() {
                 cur_desc = Some(rest.trim().to_string());
             }
+        } else if let Some(rest) = trimmed.strip_prefix("State:") {
+            if cur_state.is_none() {
+                cur_state = Some(rest.trim().to_string());
+            }
         }
     }
-    flush(&mut cur_name, &mut cur_desc, &mut items);
+    flush(&mut cur_name, &mut cur_desc, &mut cur_state, &mut items);
     format!("[{}]", items.join(","))
+}
+
+fn resolve_effective_mic(cfg: &ConfigState, device_override: Option<&str>) -> String {
+    if let Some(d) = device_override {
+        if !d.is_empty() && is_valid_mic_name(d) {
+            return d.to_string();
+        }
+    }
+    if !cfg.mic.is_empty() && cfg.mic != "@DEFAULT_SOURCE@" && is_valid_mic_name(&cfg.mic) {
+        return cfg.mic.clone();
+    }
+    for fav in &cfg.favorite_mics {
+        if !cfg.ignored_mics.iter().any(|ig| ig == fav) && source_exists(fav) {
+            return fav.clone();
+        }
+    }
+    "@DEFAULT_SOURCE@".to_string()
 }
 
 // ---------- Non-Blocking Event Broadcaster ----------
@@ -2451,7 +2692,14 @@ fn snapshot_clipboard() -> Option<(String, Vec<u8>)> {
     Some((chosen_mime.to_string(), bytes))
 }
 
-fn copy_and_paste(text: &str, auto_paste: bool, restore_clipboard: bool) -> Result<(), String> {
+fn copy_and_paste(
+    text: &str,
+    auto_paste: bool,
+    restore_clipboard: bool,
+    confirm_paste: bool,
+    active_win: Option<&extras::ActiveWindow>,
+    chars_before: Option<usize>,
+) -> Result<extras::PasteCheck, String> {
     let paste_id = PASTE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     let prev_clip = if auto_paste && restore_clipboard {
         snapshot_clipboard()
@@ -2461,29 +2709,55 @@ fn copy_and_paste(text: &str, auto_paste: bool, restore_clipboard: bool) -> Resu
 
     wl_copy_text(text)?;
 
-    if auto_paste {
-        thread::sleep(Duration::from_millis(65));
-        let _ = Command::new("hyprctl")
-            .args(["dispatch", "o.universal_paste"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+    if !auto_paste {
+        return Ok(extras::PasteCheck::Unknown);
+    }
 
-        if let Some((mime, prev_bytes)) = prev_clip {
-            let expected = text.to_string();
-            thread::spawn(move || {
-                thread::sleep(Duration::from_millis(950));
-                if PASTE_GEN.load(Ordering::SeqCst) != paste_id {
-                    return;
-                }
-                if read_clipboard_text().as_deref() == Some(expected.as_str()) {
-                    let _ = wl_copy_bytes(Some(&mime), &prev_bytes);
-                }
-            });
+    thread::sleep(Duration::from_millis(65));
+    let paste_args = active_win
+        .map(|w| extras::paste_args_for_class(&w.class))
+        .unwrap_or(&["dispatch", "o.universal_paste"]);
+    let _ = Command::new("hyprctl")
+        .args(paste_args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    let mut check = extras::PasteCheck::Unknown;
+    let mut waited_ms = 0u64;
+    if confirm_paste {
+        if let Some(win) = active_win {
+            thread::sleep(Duration::from_millis(180));
+            waited_ms = 180;
+            check = extras::atspi_confirm_paste(win.pid, text, chars_before);
         }
     }
-    Ok(())
+
+    if matches!(check, extras::PasteCheck::Missing | extras::PasteCheck::NotText) {
+        // Never overwrite clipboard when paste didn't land — keep the dictation safe for manual paste.
+        notify(
+            "TinyASR",
+            "Paste not confirmed — text kept in clipboard",
+            3200,
+        );
+        return Ok(check);
+    }
+
+    if let Some((mime, prev_bytes)) = prev_clip {
+        let expected = text.to_string();
+        let remain_ms = 950u64.saturating_sub(waited_ms);
+        thread::spawn(move || {
+            thread::sleep(Duration::from_millis(remain_ms));
+            if PASTE_GEN.load(Ordering::SeqCst) != paste_id {
+                return;
+            }
+            if read_clipboard_text().as_deref() == Some(expected.as_str()) {
+                let _ = wl_copy_bytes(Some(&mime), &prev_bytes);
+            }
+        });
+    }
+    Ok(check)
 }
 
 fn join_words(words: &[Word]) -> String {
@@ -2531,13 +2805,14 @@ struct Recording {
     reader: Option<JoinHandle<()>>,
     streamer: Option<JoinHandle<()>>,
     finalizer: Option<JoinHandle<Option<(Vec<Word>, String)>>>,
+    cold_loader: Option<JoinHandle<Result<LoadedModels, String>>>,
     stop_flag: Arc<AtomicBool>,
     cancel_flag: Arc<AtomicBool>,
     last_voice_ms: Arc<AtomicU64>,
     started: Instant,
     ducker: Arc<MediaDuckManager>,
-    duck_job: Option<JoinHandle<Vec<DuckedStream>>>,
-    duck_session: bool,
+    playback_job: Option<JoinHandle<PlaybackAction>>,
+    playback_active: bool,
 }
 
 impl Drop for Recording {
@@ -2548,7 +2823,7 @@ impl Drop for Recording {
             let _ = c.kill();
             let _ = c.wait();
         }
-        self.restore_ducked_media();
+        self.restore_playback();
         if let Some(h) = self.reader.take() {
             let _ = h.join();
         }
@@ -2557,6 +2832,7 @@ impl Drop for Recording {
         }
         // The finalizer sees the cancel flag / closed channel and exits on its own; never block on it here.
         self.finalizer.take();
+        self.cold_loader.take();
     }
 }
 
@@ -2564,19 +2840,16 @@ impl Recording {
     #[allow(clippy::too_many_arguments)]
     fn start(
         cfg: &ConfigState,
+        device_override: Option<&str>,
         last_detected_lang: String,
         hotwords: Vec<String>,
         replacements: Vec<(String, String)>,
-        registry: Arc<ModelRegistry>,
-        lid: Option<Arc<tinyasr::lid::Model>>,
+        loaded: Option<LoadedModels>,
+        cold_loader: Option<JoinHandle<Result<LoadedModels, String>>>,
         broadcaster: Broadcaster,
         ducker: Arc<MediaDuckManager>,
     ) -> Result<Self, String> {
-        let initial_mic = if is_valid_mic_name(&cfg.mic) && !cfg.mic.is_empty() {
-            cfg.mic.clone()
-        } else {
-            "@DEFAULT_SOURCE@".to_string()
-        };
+        let initial_mic = resolve_effective_mic(cfg, device_override);
 
         // Start capture immediately with zero blocking subprocesses (no pactl / paplay ahead of
         // parec). If a saved non-default mic is gone, the reader thread falls back on EOF.
@@ -2592,10 +2865,11 @@ impl Recording {
         };
         let child_arc = Arc::new(Mutex::new(Some(child)));
 
-        let duck_session = cfg.duck;
-        let duck_job = if duck_session {
+        let mode = cfg.playback_mode.clone();
+        let playback_active = mode != "keep";
+        let playback_job = if playback_active {
             let d = Arc::clone(&ducker);
-            Some(thread::spawn(move || d.duck()))
+            Some(thread::spawn(move || d.apply_mode(&mode)))
         } else {
             None
         };
@@ -2608,13 +2882,16 @@ impl Recording {
         let shared_auto_lang: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let started = Instant::now();
 
-        // Final transcript is decoded incrementally while the user is still speaking, with the
-        // same engine, beam, and hotwords as the one-shot path, so release only has to finish the
-        // last sentence instead of re-decoding the whole recording.
-        let (final_tx, final_rx) = mpsc::channel::<Vec<f32>>();
-        let finalizer = {
-            let registry = Arc::clone(&registry);
-            let lid = lid.clone();
+        // When models are already warm, decode the final transcript incrementally while speaking.
+        // When waking from idle auto-unload, capture immediately with zero clipped syllables while
+        // `cold_loader` reloads the models in parallel.
+        let (final_tx, finalizer): (
+            Option<mpsc::Sender<Vec<f32>>>,
+            Option<JoinHandle<Option<(Vec<Word>, String)>>>,
+        ) = if let Some(ref lm) = loaded {
+            let (tx, rx) = mpsc::channel::<Vec<f32>>();
+            let registry = Arc::clone(&lm.registry);
+            let lid = lm.lid.clone();
             let req_lang = cfg.lang.clone();
             let pref = cfg.preferred_variants();
             let last_det = last_detected_lang.clone();
@@ -2626,7 +2903,7 @@ impl Recording {
             } else {
                 None
             };
-            Some(thread::spawn(move || {
+            let h = thread::spawn(move || {
                 let mut inc = IncrementalFinal::new(
                     &registry,
                     lid.as_deref(),
@@ -2637,7 +2914,7 @@ impl Recording {
                     hotwords,
                     shared_lang,
                 );
-                while let Ok(chunk) = final_rx.recv() {
+                while let Ok(chunk) = rx.recv() {
                     if cancel.load(Ordering::Relaxed) {
                         return None;
                     }
@@ -2647,11 +2924,14 @@ impl Recording {
                     return None;
                 }
                 inc.finish()
-            }))
+            });
+            (Some(tx), Some(h))
+        } else {
+            (None, None)
         };
 
         let (stream_tx, stream_rx): (Option<SyncSender<Vec<f32>>>, Option<Receiver<Vec<f32>>>) =
-            if cfg.live_preview {
+            if cfg.live_preview && loaded.is_some() {
                 let (tx, rx) = mpsc::sync_channel(64);
                 (Some(tx), Some(rx))
             } else {
@@ -2746,7 +3026,9 @@ impl Recording {
                                     let take = room.min(chunk_f32.len());
                                     guard.extend_from_slice(&chunk_f32[..take]);
                                     if take > 0 {
-                                        let _ = final_tx.send(chunk_f32[..take].to_vec());
+                                        if let Some(ref ftx) = final_tx {
+                                            let _ = ftx.send(chunk_f32[..take].to_vec());
+                                        }
                                     }
                                 }
                             }
@@ -2784,7 +3066,9 @@ impl Recording {
             }
         });
 
-        let streamer = if let Some(rx) = stream_rx {
+        let streamer = if let (Some(rx), Some(lm)) = (stream_rx, loaded) {
+            let registry = Arc::clone(&lm.registry);
+            let lid = lm.lid.clone();
             let req_lang = cfg.lang.clone();
             let pref_variants = cfg.preferred_variants();
             let stop_stream = Arc::clone(&stop_flag);
@@ -2965,31 +3249,40 @@ impl Recording {
             reader: Some(reader),
             streamer,
             finalizer,
+            cold_loader,
             stop_flag,
             cancel_flag,
             last_voice_ms,
             started,
             ducker,
-            duck_job,
-            duck_session,
+            playback_job,
+            playback_active,
         })
     }
 
-    fn restore_ducked_media(&mut self) {
-        if self.duck_session {
-            self.duck_session = false;
-            let ducked = self
-                .duck_job
+    fn restore_playback(&mut self) {
+        if self.playback_active {
+            self.playback_active = false;
+            let action = self
+                .playback_job
                 .take()
                 .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            self.ducker.restore(ducked);
+                .unwrap_or(PlaybackAction::None);
+            self.ducker.restore_action(action);
         }
     }
 
     /// Stops capture. With `drain_tail` (normal release) also returns the incrementally decoded
-    /// final transcript when available; `None` means the caller must use the one-shot path.
-    fn stop(mut self, drain_tail: bool) -> (Vec<f32>, Duration, Option<FinalResult>) {
+    /// final transcript when available and any pending cold-wake model loader handle.
+    fn stop(
+        mut self,
+        drain_tail: bool,
+    ) -> (
+        Vec<f32>,
+        Duration,
+        Option<FinalResult>,
+        Option<JoinHandle<Result<LoadedModels, String>>>,
+    ) {
         let dur = self.started.elapsed();
         if !drain_tail {
             self.cancel_flag.store(true, Ordering::SeqCst);
@@ -3013,8 +3306,8 @@ impl Recording {
             let _ = child.kill();
             let _ = child.wait();
         }
-        // Restore ducked media immediately once capture ends, without waiting on decoding.
-        self.restore_ducked_media();
+        // Restore ducked/paused/muted media immediately once capture ends, without waiting on decoding.
+        self.restore_playback();
         // Reader exit drops the finalizer's sender, which tells it the audio has ended.
         if let Some(h) = self.reader.take() {
             let _ = h.join();
@@ -3033,8 +3326,9 @@ impl Recording {
         if let Some(h) = self.streamer.take() {
             let _ = h.join();
         }
+        let cold_loader = self.cold_loader.take();
         let samples = std::mem::take(&mut *self.buf.lock().unwrap());
-        (samples, dur, fin)
+        (samples, dur, fin, cold_loader)
     }
 }
 
@@ -3245,20 +3539,54 @@ impl<'m> IncrementalFinal<'m> {
 
 // ---------- Shared Engine State ----------
 
-struct Engine {
+#[derive(Clone)]
+struct LoadedModels {
     registry: Arc<ModelRegistry>,
     lid: Option<Arc<tinyasr::lid::Model>>,
+}
+
+fn load_models(models_dir: &Path, threads: usize) -> Result<LoadedModels, String> {
+    let (registry_raw, vad_bytes) = ModelRegistry::load(models_dir, threads)?;
+    let registry = Arc::new(registry_raw);
+
+    let lid_gz_path = models_dir.join("tinylid.bin.gz");
+    let lid = if lid_gz_path.exists() {
+        let lid_core = find_official_core("tinylid.bin")
+            .ok_or_else(|| "internal error: missing pinned LID metadata".to_string())?;
+        let lid_bytes =
+            load_verified_gz_bytes(&lid_gz_path, lid_core.gz_size, lid_core.gz_sha256)?;
+        let mut m = tinyasr::lid::Model::from_bytes(&lid_bytes)
+            .map_err(|e| format!("load {}: {e}", lid_gz_path.display()))?;
+        m.set_vad(&vad_bytes)
+            .map_err(|e| format!("lid set_vad: {e}"))?;
+        m.set_threads(threads);
+        Some(Arc::new(m))
+    } else {
+        None
+    };
+
+    Ok(LoadedModels { registry, lid })
+}
+
+struct Engine {
+    loaded: Option<LoadedModels>,
+    models_dir: PathBuf,
+    available_langs: Vec<String>,
+    langs_json: String,
+    pack_count: usize,
     sounds: SoundFiles,
     threads: usize,
     has_superwhisper: bool,
     cfg: ConfigState,
     hotwords: Vec<String>,
     replacements: Vec<(String, String)>,
+    stats: extras::UsageStats,
     recording: Option<Recording>,
     ducker: Arc<MediaDuckManager>,
     broadcaster: Broadcaster,
     phase: String,
     transcribing: bool,
+    last_activity: Instant,
     last_detected_lang: String,
     last_text: String,
     last_lang: String,
@@ -3269,65 +3597,57 @@ struct Engine {
 impl Engine {
     fn load(models_dir: &Path, threads: usize) -> Result<Self, String> {
         let t0 = Instant::now();
-        let (registry_raw, vad_bytes) = ModelRegistry::load(models_dir, threads)?;
-        let registry = Arc::new(registry_raw);
-
-        let lid_gz_path = models_dir.join("tinylid.bin.gz");
-        let lid = if lid_gz_path.exists() {
-            let lid_core = find_official_core("tinylid.bin")
-                .ok_or_else(|| "internal error: missing pinned LID metadata".to_string())?;
-            let lid_bytes =
-                load_verified_gz_bytes(&lid_gz_path, lid_core.gz_size, lid_core.gz_sha256)?;
-            let mut m = tinyasr::lid::Model::from_bytes(&lid_bytes)
-                .map_err(|e| format!("load {}: {e}", lid_gz_path.display()))?;
-            m.set_vad(&vad_bytes)
-                .map_err(|e| format!("lid set_vad: {e}"))?;
-            m.set_threads(threads);
-            Some(Arc::new(m))
-        } else {
-            None
-        };
+        let lm = load_models(models_dir, threads)?;
+        let available_langs = lm.registry.available_langs.clone();
+        let langs_json = lm.registry.langs_json();
+        let pack_count = lm.registry.models.len();
 
         let mut cfg = ConfigState::load();
-        if cfg.lang != "auto" && registry.normalize_lang(&cfg.lang).is_none() {
+        if cfg.lang != "auto" && lm.registry.normalize_lang(&cfg.lang).is_none() {
             cfg.lang = "auto".to_string();
         }
         let hotwords = load_hotwords();
         let replacements = load_replacements();
-        let sounds = ensure_sounds();
+        let sounds = ensure_sounds(&cfg.sound_style, cfg.sound_volume);
+        let stats = extras::UsageStats::load();
         let has_superwhisper = command_in_path("superwhisper");
-        let default_lang = registry
-            .available_langs
+        let default_lang = available_langs
             .first()
             .cloned()
             .unwrap_or_else(|| "en".to_string());
 
         eprintln!(
-            "[tinyasr-dictate] Loaded {} model pack(s) covering {} lang(s) in {:.0} ms (threads={}, lang={}, beam={}, indicator={}, glow={})",
-            registry.models.len(),
-            registry.available_langs.len(),
+            "[tinyasr-dictate] Loaded {} model pack(s) covering {} lang(s) in {:.0} ms (threads={}, lang={}, beam={}, indicator={}, glow={}, playback={})",
+            pack_count,
+            available_langs.len(),
             t0.elapsed().as_secs_f64() * 1000.0,
             threads,
             cfg.lang,
             cfg.beam,
             cfg.indicator,
-            cfg.glow_color
+            cfg.glow_color,
+            cfg.playback_mode
         );
 
         Ok(Self {
-            registry,
-            lid,
+            loaded: Some(lm),
+            models_dir: models_dir.to_path_buf(),
+            available_langs,
+            langs_json,
+            pack_count,
             sounds,
             threads,
             has_superwhisper,
             cfg,
             hotwords,
             replacements,
+            stats,
             recording: None,
             ducker: Arc::new(MediaDuckManager::new()),
             broadcaster: Broadcaster::new(),
             phase: "idle".to_string(),
             transcribing: false,
+            last_activity: Instant::now(),
             last_detected_lang: default_lang,
             last_text: String::new(),
             last_lang: String::new(),
@@ -3336,9 +3656,25 @@ impl Engine {
         })
     }
 
+    fn ensure_loaded(&mut self) -> Result<LoadedModels, String> {
+        self.last_activity = Instant::now();
+        if let Some(ref lm) = self.loaded {
+            return Ok(lm.clone());
+        }
+        let lm = load_models(&self.models_dir, self.threads)?;
+        self.available_langs = lm.registry.available_langs.clone();
+        self.langs_json = lm.registry.langs_json();
+        self.pack_count = lm.registry.models.len();
+        self.loaded = Some(lm.clone());
+        release_free_memory();
+        self.broadcast_state();
+        Ok(lm)
+    }
+
     fn state_json(&self) -> String {
+        let (today_words, streak_days) = self.stats.live_today_and_streak();
         format!(
-            "{{\"type\":\"state\",\"phase\":\"{}\",\"recording\":{},\"lang\":\"{}\",\"lang_label\":\"{}\",\"ar_dialect\":\"{}\",\"beam\":{},\"indicator\":\"{}\",\"glow_color\":\"{}\",\"live_preview\":{},\"sounds\":{},\"duck\":{},\"auto_paste\":{},\"restore_clipboard\":{},\"history_enabled\":{},\"has_superwhisper\":{},\"mic\":\"{}\",\"threads\":{},\"vocab_count\":{},\"replace_count\":{},\"last_text\":\"{}\",\"last_lang\":\"{}\",\"last_ms\":{},\"last_dur\":{:.2}}}",
+            "{{\"type\":\"state\",\"phase\":\"{}\",\"recording\":{},\"lang\":\"{}\",\"lang_label\":\"{}\",\"ar_dialect\":\"{}\",\"beam\":{},\"indicator\":\"{}\",\"glow_color\":\"{}\",\"live_preview\":{},\"sounds\":{},\"sound_style\":\"{}\",\"sound_volume\":{},\"duck\":{},\"playback_mode\":\"{}\",\"auto_paste\":{},\"smart_spacing\":{},\"confirm_paste\":{},\"auto_learn\":{},\"restore_clipboard\":{},\"history_enabled\":{},\"auto_unload_min\":{},\"models_loaded\":{},\"has_superwhisper\":{},\"mic\":\"{}\",\"threads\":{},\"vocab_count\":{},\"replace_count\":{},\"stats_dictations\":{},\"stats_words\":{},\"stats_today_words\":{},\"stats_streak\":{},\"last_text\":\"{}\",\"last_lang\":\"{}\",\"last_ms\":{},\"last_dur\":{:.2}}}",
             json_escape(&self.phase),
             self.recording.is_some(),
             json_escape(&self.cfg.lang),
@@ -3349,15 +3685,27 @@ impl Engine {
             json_escape(&self.cfg.glow_color),
             self.cfg.live_preview,
             self.cfg.sounds,
+            json_escape(&self.cfg.sound_style),
+            self.cfg.sound_volume,
             self.cfg.duck,
+            json_escape(&self.cfg.playback_mode),
             self.cfg.auto_paste,
+            self.cfg.smart_spacing,
+            self.cfg.confirm_paste,
+            self.cfg.auto_learn,
             self.cfg.restore_clipboard,
             self.cfg.history_enabled,
+            self.cfg.auto_unload_min,
+            self.loaded.is_some(),
             self.has_superwhisper,
             json_escape(&self.cfg.mic),
             self.threads,
             self.hotwords.len(),
             self.replacements.len(),
+            self.stats.total_dictations,
+            self.stats.total_words,
+            today_words,
+            streak_days,
             json_escape(&self.last_text),
             json_escape(&self.last_lang),
             self.last_ms,
@@ -3525,20 +3873,31 @@ fn release_free_memory() {
     }
 }
 
-fn handle_start(eng: &mut Engine) -> String {
+fn handle_start(eng: &mut Engine, device_override: Option<&str>) -> String {
     if eng.recording.is_some() {
         return "ALREADY_RECORDING\n".to_string();
     }
     if eng.transcribing {
         return "BUSY transcribing\n".to_string();
     }
+    eng.last_activity = Instant::now();
+    // If models were unloaded while idle, start capture immediately and reload them in parallel.
+    let loaded = eng.loaded.clone();
+    let cold_loader = if loaded.is_none() {
+        let dir = eng.models_dir.clone();
+        let threads = eng.threads;
+        Some(thread::spawn(move || load_models(&dir, threads)))
+    } else {
+        None
+    };
     match Recording::start(
         &eng.cfg,
+        device_override,
         eng.last_detected_lang.clone(),
         eng.hotwords.clone(),
         eng.replacements.clone(),
-        Arc::clone(&eng.registry),
-        eng.lid.clone(),
+        loaded,
+        cold_loader,
         eng.broadcaster.clone(),
         Arc::clone(&eng.ducker),
     ) {
@@ -3546,7 +3905,7 @@ fn handle_start(eng: &mut Engine) -> String {
             eng.recording = Some(rec);
             eng.phase = "recording".to_string();
             eng.broadcast_state();
-            play_sound(&eng.sounds.start, eng.cfg.sounds);
+            play_sound(&eng.sounds.start, eng.cfg.sounds_active());
             if !eng.broadcaster.has_clients() || eng.cfg.indicator == "off" {
                 notify("🎙 TinyASR", &format!("Listening — {}", lang_label(&eng.cfg.lang)), 30_000);
             }
@@ -3562,20 +3921,35 @@ fn handle_start(eng: &mut Engine) -> String {
     }
 }
 
+fn save_failed_dictation(eng_bg: &Arc<Mutex<Engine>>, pcm: &[f32], dur_s: f32, err: &str) {
+    if pcm.len() < 2400 {
+        return;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let fname = extras::save_failed_wav(&extras::failed_audio_dir(), ts, pcm).unwrap_or_default();
+    let eng = eng_bg.lock().unwrap();
+    if eng.cfg.history_enabled {
+        append_failed_history(ts, dur_s, err, &fname);
+    }
+}
+
 fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
-    let (rec, cfg, registry, lid, hotwords, replacements, last_det, sounds, broadcaster) = {
+    let (rec, cfg, loaded_opt, hotwords, replacements, last_det, sounds, broadcaster) = {
         let mut eng = engine_arc.lock().unwrap();
         let Some(rec) = eng.recording.take() else {
             return "NOT_RECORDING\n".to_string();
         };
         eng.transcribing = true;
+        eng.last_activity = Instant::now();
         eng.phase = "transcribing".to_string();
         eng.broadcast_state();
         (
             rec,
             eng.cfg.clone(),
-            Arc::clone(&eng.registry),
-            eng.lid.clone(),
+            eng.loaded.clone(),
             eng.hotwords.clone(),
             eng.replacements.clone(),
             eng.last_detected_lang.clone(),
@@ -3594,8 +3968,48 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
         }
         let _trim = TrimOnExit;
 
-        let (pcm, dur, fin) = rec.stop(true);
-        play_sound(&sounds.stop, cfg.sounds);
+        let (pcm, dur, fin, cold_loader) = rec.stop(true);
+        let dur_s = dur.as_secs_f32();
+        play_sound(&sounds.stop, cfg.sounds_active());
+
+        // Resolve models if woken from idle auto-unload.
+        let loaded = match (loaded_opt, cold_loader) {
+            (Some(lm), _) => lm,
+            (None, Some(h)) => match h.join().map_err(|_| "model loader panicked".to_string()).and_then(|r| r) {
+                Ok(lm) => {
+                    let mut eng = eng_bg.lock().unwrap();
+                    eng.available_langs = lm.registry.available_langs.clone();
+                    eng.langs_json = lm.registry.langs_json();
+                    eng.pack_count = lm.registry.models.len();
+                    eng.loaded = Some(lm.clone());
+                    lm
+                }
+                Err(e) => {
+                    save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
+                    let mut eng = eng_bg.lock().unwrap();
+                    eng.transcribing = false;
+                    eng.phase = "idle".to_string();
+                    eng.broadcast_state();
+                    notify("TinyASR Error", &e, 4000);
+                    return;
+                }
+            },
+            (None, None) => {
+                let res = eng_bg.lock().unwrap().ensure_loaded();
+                match res {
+                    Ok(lm) => lm,
+                    Err(e) => {
+                        save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
+                        let mut eng = eng_bg.lock().unwrap();
+                        eng.transcribing = false;
+                        eng.phase = "idle".to_string();
+                        eng.broadcast_state();
+                        notify("TinyASR Error", &e, 4000);
+                        return;
+                    }
+                }
+            }
+        };
 
         if pcm.len() < 2400 {
             let mut eng = eng_bg.lock().unwrap();
@@ -3617,8 +4031,8 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 ms,
             )),
             None => run_transcription_job(
-                &registry,
-                lid.as_deref(),
+                &loaded.registry,
+                loaded.lid.as_deref(),
                 &pcm,
                 &cfg.lang,
                 &pref_variants,
@@ -3628,18 +4042,19 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 &replacements,
             ),
         };
-        drop(pcm);
         if let Ok((_, ref lang, ms)) = result {
             eprintln!(
                 "[tinyasr-dictate] final={mode} lang={lang} audio={:.2}s decode_after_release={ms}ms",
-                dur.as_secs_f32()
+                dur_s
             );
         }
         match result {
-            Ok((text, lang, ms)) => {
+            Ok((mut text, lang, ms)) => {
                 if text.is_empty() {
+                    drop(pcm);
                     let mut eng = eng_bg.lock().unwrap();
                     eng.transcribing = false;
+                    eng.last_activity = Instant::now();
                     eng.phase = "idle".to_string();
                     eng.broadcast_state();
                     if !broadcaster.has_clients() {
@@ -3648,16 +4063,45 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                     return;
                 }
 
-                if let Err(e) = copy_and_paste(&text, cfg.auto_paste, cfg.restore_clipboard) {
-                    let mut eng = eng_bg.lock().unwrap();
-                    eng.transcribing = false;
-                    eng.phase = "idle".to_string();
-                    eng.broadcast_state();
-                    notify("TinyASR Paste Error", &e, 4000);
-                    return;
+                // Query active window + AT-SPI cursor context for smart spacing, casing, and paste routing.
+                let active_win = if cfg.auto_paste {
+                    extras::query_active_window()
+                } else {
+                    None
+                };
+                let cursor_ctx = if cfg.auto_paste && cfg.smart_spacing {
+                    active_win.as_ref().and_then(|w| extras::atspi_cursor(w.pid))
+                } else {
+                    None
+                };
+                if let Some(ref ctx) = cursor_ctx {
+                    text = extras::apply_cursor_context(&text, ctx, &hotwords);
                 }
+                let chars_before = cursor_ctx.as_ref().and_then(|c| c.chars);
 
-                let dur_s = dur.as_secs_f32();
+                let paste_res = copy_and_paste(
+                    &text,
+                    cfg.auto_paste,
+                    cfg.restore_clipboard,
+                    cfg.confirm_paste,
+                    active_win.as_ref(),
+                    chars_before,
+                );
+                let paste_check = match paste_res {
+                    Ok(pc) => pc,
+                    Err(e) => {
+                        save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
+                        let mut eng = eng_bg.lock().unwrap();
+                        eng.transcribing = false;
+                        eng.last_activity = Instant::now();
+                        eng.phase = "idle".to_string();
+                        eng.broadcast_state();
+                        notify("TinyASR Paste Error", &e, 4000);
+                        return;
+                    }
+                };
+                drop(pcm);
+
                 if cfg.history_enabled {
                     append_history(&lang, dur_s, ms, &text);
                 }
@@ -3665,14 +4109,79 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 {
                     let mut eng = eng_bg.lock().unwrap();
                     eng.transcribing = false;
+                    eng.last_activity = Instant::now();
                     eng.last_text = text.clone();
                     eng.last_lang = lang.clone();
                     eng.last_detected_lang = lang.clone();
                     eng.last_ms = ms;
                     eng.last_dur = dur_s;
+                    eng.stats.record(dur_s, &text);
                     eng.phase = "done".to_string();
                     eng.broadcast_state();
                     eng.phase = "idle".to_string();
+                }
+
+                // Auto-learn small user corrections right after paste lands in an accessible editor.
+                if cfg.auto_learn && paste_check == extras::PasteCheck::Landed {
+                    if let Some(win) = active_win {
+                        let eng_learn = Arc::clone(&eng_bg);
+                        let pasted_snap = text.clone();
+                        thread::spawn(move || {
+                            let Some((before, after)) =
+                                extras::atspi_watch_edits(&win, &pasted_snap, 12)
+                            else {
+                                return;
+                            };
+                            let corrections =
+                                extras::extract_corrections(&pasted_snap, &before, &after);
+                            if corrections.is_empty() {
+                                return;
+                            }
+                            let mut learned = Vec::new();
+                            {
+                                let mut eng = eng_learn.lock().unwrap();
+                                let mut hw_dirty = false;
+                                let mut rep_dirty = false;
+                                for (from, to) in corrections {
+                                    if !eng
+                                        .hotwords
+                                        .iter()
+                                        .any(|w| w.eq_ignore_ascii_case(&to))
+                                        && eng.hotwords.len() < MAX_VOCAB_ENTRIES
+                                    {
+                                        eng.hotwords.push(to.clone());
+                                        hw_dirty = true;
+                                    }
+                                    if !eng
+                                        .replacements
+                                        .iter()
+                                        .any(|(ef, _)| ef.eq_ignore_ascii_case(&from))
+                                        && eng.replacements.len() < MAX_REPLACE_ENTRIES
+                                    {
+                                        eng.replacements.push((from.clone(), to.clone()));
+                                        rep_dirty = true;
+                                        learned.push(format!("{from} → {to}"));
+                                    }
+                                }
+                                if hw_dirty {
+                                    save_hotwords(&eng.hotwords);
+                                }
+                                if rep_dirty {
+                                    save_replacements(&eng.replacements);
+                                }
+                                if hw_dirty || rep_dirty {
+                                    eng.broadcast_state();
+                                }
+                            }
+                            if !learned.is_empty() {
+                                notify(
+                                    "TinyASR Learned Correction",
+                                    &learned.join(", "),
+                                    2800,
+                                );
+                            }
+                        });
+                    }
                 }
 
                 if !broadcaster.has_clients() || cfg.indicator == "off" {
@@ -3686,8 +4195,10 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 }
             }
             Err(e) => {
+                save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
                 let mut eng = eng_bg.lock().unwrap();
                 eng.transcribing = false;
+                eng.last_activity = Instant::now();
                 eng.phase = "idle".to_string();
                 eng.broadcast_state();
                 notify("TinyASR Error", &e, 4000);
@@ -3702,7 +4213,8 @@ fn handle_cancel(eng: &mut Engine) -> String {
     if let Some(rec) = eng.recording.take() {
         let _ = rec.stop(false);
         release_free_memory();
-        play_sound(&eng.sounds.cancel, eng.cfg.sounds);
+        play_sound(&eng.sounds.cancel, eng.cfg.sounds_active());
+        eng.last_activity = Instant::now();
         eng.phase = "idle".to_string();
         eng.broadcast_state();
         if !eng.broadcaster.has_clients() {
@@ -3722,20 +4234,148 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
     };
 
     match cmd {
-        "start" => handle_start(&mut engine_arc.lock().unwrap()),
+        "start" => {
+            let mut dev_override: Option<&str> = None;
+            if parts.len() >= 3 && parts[1] == "--device" {
+                dev_override = Some(parts[2]);
+            }
+            handle_start(&mut engine_arc.lock().unwrap(), dev_override)
+        }
         "stop" => handle_stop(engine_arc),
         "toggle" => {
             let is_rec = engine_arc.lock().unwrap().recording.is_some();
             if is_rec {
                 handle_stop(engine_arc)
             } else {
-                handle_start(&mut engine_arc.lock().unwrap())
+                handle_start(&mut engine_arc.lock().unwrap(), None)
             }
         }
         "cancel" => handle_cancel(&mut engine_arc.lock().unwrap()),
+        "unload" => {
+            let mut eng = engine_arc.lock().unwrap();
+            if eng.recording.is_some() || eng.transcribing {
+                return "BUSY recording or transcribing\n".to_string();
+            }
+            eng.loaded = None;
+            release_free_memory();
+            eng.broadcast_state();
+            "OK unloaded\n".to_string()
+        }
+        "load" => {
+            let mut eng = engine_arc.lock().unwrap();
+            match eng.ensure_loaded() {
+                Ok(_) => format!("OK loaded packs={}\n", eng.pack_count),
+                Err(e) => format!("ERR {e}\n"),
+            }
+        }
+        "read" => {
+            let text = engine_arc.lock().unwrap().last_text.clone();
+            if text.is_empty() {
+                "ERR no recent dictation\n".to_string()
+            } else {
+                format!("{text}\n")
+            }
+        }
+        "stats" => format!("{}\n", engine_arc.lock().unwrap().stats.to_json()),
         "state-json" => format!("{}\n", engine_arc.lock().unwrap().state_json()),
-        "langs" => format!("{}\n", engine_arc.lock().unwrap().registry.langs_json()),
-        "mics" => format!("{}\n", list_mics_json()),
+        "langs" => format!("{}\n", engine_arc.lock().unwrap().langs_json),
+        "mics" => {
+            let (favs, ignored) = {
+                let eng = engine_arc.lock().unwrap();
+                (eng.cfg.favorite_mics.clone(), eng.cfg.ignored_mics.clone())
+            };
+            format!("{}\n", list_mics_json(&favs, &ignored))
+        }
+        "mic" => {
+            let sub = parts.get(1).copied().unwrap_or("list");
+            match sub {
+                "list" => {
+                    let (favs, ignored) = {
+                        let eng = engine_arc.lock().unwrap();
+                        (eng.cfg.favorite_mics.clone(), eng.cfg.ignored_mics.clone())
+                    };
+                    format!("{}\n", list_mics_json(&favs, &ignored))
+                }
+                "favorite" => {
+                    let Some(name) = parts.get(2).copied() else {
+                        return "ERR usage: mic favorite <name>\n".to_string();
+                    };
+                    if !is_valid_mic_name(name) {
+                        return "ERR invalid microphone identifier\n".to_string();
+                    }
+                    let mut eng = engine_arc.lock().unwrap();
+                    let enabled = if let Some(pos) = eng.cfg.favorite_mics.iter().position(|m| m == name) {
+                        eng.cfg.favorite_mics.remove(pos);
+                        false
+                    } else {
+                        eng.cfg.favorite_mics.push(name.to_string());
+                        eng.cfg.ignored_mics.retain(|m| m != name);
+                        true
+                    };
+                    eng.cfg.save();
+                    eng.broadcast_state();
+                    format!("OK favorite={name} enabled={enabled}\n")
+                }
+                "ignore" => {
+                    let Some(name) = parts.get(2).copied() else {
+                        return "ERR usage: mic ignore <name>\n".to_string();
+                    };
+                    if !is_valid_mic_name(name) {
+                        return "ERR invalid microphone identifier\n".to_string();
+                    }
+                    let mut eng = engine_arc.lock().unwrap();
+                    let enabled = if let Some(pos) = eng.cfg.ignored_mics.iter().position(|m| m == name) {
+                        eng.cfg.ignored_mics.remove(pos);
+                        false
+                    } else {
+                        eng.cfg.ignored_mics.push(name.to_string());
+                        eng.cfg.favorite_mics.retain(|m| m != name);
+                        true
+                    };
+                    eng.cfg.save();
+                    eng.broadcast_state();
+                    format!("OK ignored={name} enabled={enabled}\n")
+                }
+                "keep-ready" => {
+                    let arg = parts.get(2).copied().unwrap_or("status");
+                    match arg {
+                        "on" | "true" | "1" => match extras::set_keep_mic_ready(true) {
+                            Ok(s) => s,
+                            Err(e) => format!("ERR {e}\n"),
+                        },
+                        "off" | "false" | "0" => match extras::set_keep_mic_ready(false) {
+                            Ok(s) => s,
+                            Err(e) => format!("ERR {e}\n"),
+                        },
+                        "status" => format!(
+                            "OK keep_mic_ready={}\n",
+                            if extras::wireplumber_keep_ready_path().exists() {
+                                "on"
+                            } else {
+                                "off"
+                            }
+                        ),
+                        _ => "ERR usage: mic keep-ready <on|off|status>\n".to_string(),
+                    }
+                }
+                _ => "ERR usage: mic <list|favorite <name>|ignore <name>|keep-ready <on|off|status>>\n".to_string(),
+            }
+        }
+        "sound" => {
+            if parts.get(1).copied() == Some("preview") {
+                let which = parts.get(2).copied().unwrap_or("start");
+                let eng = engine_arc.lock().unwrap();
+                let path = match which {
+                    "stop" => &eng.sounds.stop,
+                    "cancel" => &eng.sounds.cancel,
+                    _ => &eng.sounds.start,
+                };
+                play_sound(path, eng.cfg.sound_style != "off" && eng.cfg.sound_volume > 0);
+                format!("OK preview {which}\n")
+            } else {
+                "ERR usage: sound preview <start|stop|cancel>\n".to_string()
+            }
+        }
         "lang" => {
             let mut eng = engine_arc.lock().unwrap();
             if parts.len() == 1 {
@@ -3750,7 +4390,7 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
             let arg = parts[1];
             let next = if arg.eq_ignore_ascii_case("cycle") {
                 let mut cycle: Vec<String> = vec!["auto".to_string()];
-                for c in &eng.registry.available_langs {
+                for c in &eng.available_langs {
                     if cycle.len() < 8 {
                         cycle.push(c.clone());
                     }
@@ -3761,10 +4401,15 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     .map(|i| (i + 1) % cycle.len())
                     .unwrap_or(0);
                 cycle[idx].clone()
-            } else if let Some(norm) = eng.registry.normalize_lang(arg) {
-                norm
             } else {
-                return format!("ERR language '{arg}' is not installed\n");
+                let lm = match eng.ensure_loaded() {
+                    Ok(lm) => lm,
+                    Err(e) => return format!("ERR {e}\n"),
+                };
+                match lm.registry.normalize_lang(arg) {
+                    Some(norm) => norm,
+                    None => return format!("ERR language '{arg}' is not installed\n"),
+                }
             };
             eng.cfg.lang = next.clone();
             if next.starts_with("ar") {
@@ -3821,12 +4466,44 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     Some(b) => eng.cfg.sounds = b,
                     None => return "ERR boolean expected\n".to_string(),
                 },
+                "sound_style"
+                    if matches!(val, "simple" | "classic" | "mechanical" | "off") =>
+                {
+                    eng.cfg.sound_style = val.to_string();
+                    eng.sounds = ensure_sounds(&eng.cfg.sound_style, eng.cfg.sound_volume);
+                }
+                "sound_volume" => match val.parse::<u8>() {
+                    Ok(v) if v <= 100 => {
+                        eng.cfg.sound_volume = v;
+                        eng.sounds = ensure_sounds(&eng.cfg.sound_style, eng.cfg.sound_volume);
+                    }
+                    _ => return "ERR sound_volume must be 0..100\n".to_string(),
+                },
                 "duck" => match parse_bool(val) {
-                    Some(b) => eng.cfg.duck = b,
+                    Some(b) => {
+                        eng.cfg.duck = b;
+                        eng.cfg.playback_mode = if b { "duck" } else { "keep" }.to_string();
+                    }
                     None => return "ERR boolean expected\n".to_string(),
                 },
+                "playback_mode" if matches!(val, "duck" | "pause" | "mute" | "keep") => {
+                    eng.cfg.playback_mode = val.to_string();
+                    eng.cfg.duck = val == "duck";
+                }
                 "auto_paste" => match parse_bool(val) {
                     Some(b) => eng.cfg.auto_paste = b,
+                    None => return "ERR boolean expected\n".to_string(),
+                },
+                "smart_spacing" => match parse_bool(val) {
+                    Some(b) => eng.cfg.smart_spacing = b,
+                    None => return "ERR boolean expected\n".to_string(),
+                },
+                "confirm_paste" => match parse_bool(val) {
+                    Some(b) => eng.cfg.confirm_paste = b,
+                    None => return "ERR boolean expected\n".to_string(),
+                },
+                "auto_learn" => match parse_bool(val) {
+                    Some(b) => eng.cfg.auto_learn = b,
                     None => return "ERR boolean expected\n".to_string(),
                 },
                 "restore_clipboard" => match parse_bool(val) {
@@ -3836,6 +4513,10 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 "history_enabled" => match parse_bool(val) {
                     Some(b) => eng.cfg.history_enabled = b,
                     None => return "ERR boolean expected\n".to_string(),
+                },
+                "auto_unload_min" => match val.parse::<u32>() {
+                    Ok(m) if m <= 120 => eng.cfg.auto_unload_min = m,
+                    _ => return "ERR auto_unload_min must be 0..120\n".to_string(),
                 },
                 "mic" => {
                     if val.is_empty() {
@@ -3910,7 +4591,55 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     eng.broadcast_state();
                     format!("OK removed '{phrase}'\n")
                 }
-                _ => "ERR usage: vocab <list|add|remove> [phrase]\n".to_string(),
+                "pronounce" => {
+                    if parts.len() < 4 {
+                        return "ERR usage: vocab pronounce <word> <alias1, alias2>\n".to_string();
+                    }
+                    let word = sanitize_single_line(parts[2]);
+                    let rest_pos = trimmed
+                        .find(parts[2])
+                        .map(|p| p + parts[2].len())
+                        .unwrap_or(trimmed.len());
+                    let aliases_raw = trimmed[rest_pos..].trim();
+                    if word.is_empty() || word.chars().count() > MAX_PHRASE_CHARS {
+                        return "ERR invalid target word\n".to_string();
+                    }
+                    if !eng.hotwords.iter().any(|w| w.eq_ignore_ascii_case(&word))
+                        && eng.hotwords.len() < MAX_VOCAB_ENTRIES
+                    {
+                        eng.hotwords.push(word.clone());
+                        save_hotwords(&eng.hotwords);
+                    }
+                    let mut added = 0usize;
+                    for a_raw in aliases_raw.split(',') {
+                        let a = sanitize_single_line(a_raw);
+                        if a.is_empty() || a.chars().count() > MAX_PHRASE_CHARS {
+                            continue;
+                        }
+                        if eng.replacements.len() >= MAX_REPLACE_ENTRIES
+                            && !eng.replacements.iter().any(|(ef, _)| ef.eq_ignore_ascii_case(&a))
+                        {
+                            continue;
+                        }
+                        eng.replacements.retain(|(ef, _)| !ef.eq_ignore_ascii_case(&a));
+                        eng.replacements.push((a, word.clone()));
+                        added += 1;
+                    }
+                    save_replacements(&eng.replacements);
+                    eng.broadcast_state();
+                    format!("OK pronounce '{word}' ({added} alias(es))\n")
+                }
+                "suggest" => {
+                    let existing = eng.hotwords.clone();
+                    drop(eng);
+                    let suggestions = extras::suggest_vocab_terms(&existing);
+                    let items: Vec<String> = suggestions
+                        .iter()
+                        .map(|w| format!("\"{}\"", json_escape(w)))
+                        .collect();
+                    format!("[{}]\n", items.join(","))
+                }
+                _ => "ERR usage: vocab <list|add|remove|pronounce|suggest> [phrase]\n".to_string(),
             }
         }
         "replace" => {
@@ -4007,10 +4736,97 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 }
                 "clear" => {
                     let _ = fs::remove_file(history_path());
+                    let _ = fs::remove_dir_all(extras::failed_audio_dir());
                     engine_arc.lock().unwrap().broadcast_state();
                     "OK cleared\n".to_string()
                 }
-                _ => "ERR usage: history <list [N]|copy <index>|clear>\n".to_string(),
+                "retry" => {
+                    let Some(idx) = parts.get(2).and_then(|s| s.parse::<usize>().ok()) else {
+                        return "ERR usage: history retry <index>\n".to_string();
+                    };
+                    let Some(line) = read_history_raw_line(idx) else {
+                        return "ERR history entry not found\n".to_string();
+                    };
+                    if !line.contains("\"failed\":true") {
+                        return "ERR history entry did not fail\n".to_string();
+                    }
+                    let Some(audio_file) = extract_json_string_field(&line, "audio") else {
+                        return "ERR failed entry has no saved audio\n".to_string();
+                    };
+                    if !extras::is_valid_failed_audio_name(&audio_file) {
+                        return "ERR invalid saved audio reference\n".to_string();
+                    }
+                    let wav_path = extras::failed_audio_dir().join(&audio_file);
+                    let pcm = match extras::read_wav_16k_mono(&wav_path) {
+                        Ok(p) => p,
+                        Err(e) => return format!("ERR {e}\n"),
+                    };
+                    let dur_s = pcm.len() as f32 / 16000.0;
+                    let (lm, cfg, last_det, hw, rep) = {
+                        let mut eng = engine_arc.lock().unwrap();
+                        let lm = match eng.ensure_loaded() {
+                            Ok(lm) => lm,
+                            Err(e) => return format!("ERR {e}\n"),
+                        };
+                        (
+                            lm,
+                            eng.cfg.clone(),
+                            eng.last_detected_lang.clone(),
+                            eng.hotwords.clone(),
+                            eng.replacements.clone(),
+                        )
+                    };
+                    let pref = cfg.preferred_variants();
+                    let res = run_transcription_job(
+                        &lm.registry,
+                        lm.lid.as_deref(),
+                        &pcm,
+                        &cfg.lang,
+                        &pref,
+                        &last_det,
+                        cfg.beam,
+                        &hw,
+                        &rep,
+                    );
+                    drop(pcm);
+                    release_free_memory();
+                    match res {
+                        Ok((text, lang, ms)) => {
+                            if text.is_empty() {
+                                return "ERR no speech detected\n".to_string();
+                            }
+                            let _ = wl_copy_text(&text);
+                            let ts = SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            let new_line = format!(
+                                "{{\"ts\":{},\"lang\":\"{}\",\"dur\":{:.2},\"ms\":{},\"text\":\"{}\"}}",
+                                ts,
+                                json_escape(&lang),
+                                dur_s,
+                                ms,
+                                json_escape(&text)
+                            );
+                            let _ = replace_history_entry(idx, &new_line);
+                            let _ = fs::remove_file(&wav_path);
+                            {
+                                let mut eng = engine_arc.lock().unwrap();
+                                eng.last_text = text.clone();
+                                eng.last_lang = lang.clone();
+                                eng.last_detected_lang = lang.clone();
+                                eng.last_ms = ms;
+                                eng.last_dur = dur_s;
+                                eng.stats.record(dur_s, &text);
+                                eng.broadcast_state();
+                            }
+                            notify("✓ TinyASR Retry Recovered", "Copied recovered text to clipboard", 2600);
+                            format!("OK [{lang}, {ms} ms] {text}\n")
+                        }
+                        Err(e) => format!("ERR {e}\n"),
+                    }
+                }
+                _ => "ERR usage: history <list [N]|copy <index>|retry <index>|clear>\n".to_string(),
             }
         }
         "transcribe-incremental" => {
@@ -4024,11 +4840,14 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 return "ERR usage: transcribe-incremental <audio_path> [lang]\n".to_string();
             };
             let path = path.trim();
-            let (reg, lid, cfg, last_det, hw, rep) = {
-                let eng = engine_arc.lock().unwrap();
+            let (lm, cfg, last_det, hw, rep) = {
+                let mut eng = engine_arc.lock().unwrap();
+                let lm = match eng.ensure_loaded() {
+                    Ok(lm) => lm,
+                    Err(e) => return format!("ERR {e}\n"),
+                };
                 (
-                    Arc::clone(&eng.registry),
-                    eng.lid.clone(),
+                    lm,
                     eng.cfg.clone(),
                     eng.last_detected_lang.clone(),
                     eng.hotwords.clone(),
@@ -4043,8 +4862,8 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
             };
             let t_feed = Instant::now();
             let mut inc = IncrementalFinal::new(
-                &reg,
-                lid.as_deref(),
+                &lm.registry,
+                lm.lid.as_deref(),
                 &req,
                 pref.clone(),
                 last_det.clone(),
@@ -4060,8 +4879,8 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
             let inc_out = inc.finish();
             let tail_ms = t_tail.elapsed().as_millis();
             let full = run_transcription_job(
-                &reg,
-                lid.as_deref(),
+                &lm.registry,
+                lm.lid.as_deref(),
                 &pcm,
                 &req,
                 &pref,
@@ -4095,11 +4914,14 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 return "ERR usage: transcribe <audio_path> [lang]\n".to_string();
             };
             let path = path.trim();
-            let (reg, lid, cfg, last_det, hw, rep) = {
-                let eng = engine_arc.lock().unwrap();
+            let (lm, cfg, last_det, hw, rep) = {
+                let mut eng = engine_arc.lock().unwrap();
+                let lm = match eng.ensure_loaded() {
+                    Ok(lm) => lm,
+                    Err(e) => return format!("ERR {e}\n"),
+                };
                 (
-                    Arc::clone(&eng.registry),
-                    eng.lid.clone(),
+                    lm,
                     eng.cfg.clone(),
                     eng.last_detected_lang.clone(),
                     eng.hotwords.clone(),
@@ -4111,8 +4933,8 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
             match decode_audio_ffmpeg(path) {
                 Ok(pcm) => {
                     let res = run_transcription_job(
-                        &reg,
-                        lid.as_deref(),
+                        &lm.registry,
+                        lm.lid.as_deref(),
                         &pcm,
                         req,
                         &pref,
@@ -4134,9 +4956,10 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
         "status" => {
             let eng = engine_arc.lock().unwrap();
             format!(
-                "OK recording={} transcribing={} lang={} ({}) beam={} indicator={} glow={} live_preview={} sounds={} duck={} auto_paste={} restore_clipboard={} history={} mic={} threads={} packs={}\n",
+                "OK recording={} transcribing={} models_loaded={} lang={} ({}) beam={} indicator={} glow={} live_preview={} sounds={} sound_style={} sound_volume={} playback_mode={} duck={} auto_paste={} smart_spacing={} confirm_paste={} auto_learn={} restore_clipboard={} history={} auto_unload_min={} mic={} threads={} packs={}\n",
                 eng.recording.is_some(),
                 eng.transcribing,
+                eng.loaded.is_some(),
                 eng.cfg.lang,
                 lang_label(&eng.cfg.lang),
                 eng.cfg.beam,
@@ -4144,13 +4967,20 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 eng.cfg.glow_color,
                 eng.cfg.live_preview,
                 eng.cfg.sounds,
+                eng.cfg.sound_style,
+                eng.cfg.sound_volume,
+                eng.cfg.playback_mode,
                 eng.cfg.duck,
                 eng.cfg.auto_paste,
+                eng.cfg.smart_spacing,
+                eng.cfg.confirm_paste,
+                eng.cfg.auto_learn,
                 eng.cfg.restore_clipboard,
                 eng.cfg.history_enabled,
+                eng.cfg.auto_unload_min,
                 eng.cfg.mic,
                 eng.threads,
-                eng.registry.models.len()
+                eng.pack_count
             )
         }
         _ => format!("ERR unknown command '{cmd}'\n"),
@@ -4230,6 +5060,33 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
 
     let engine = Arc::new(Mutex::new(Engine::load(&models_dir, threads)?));
     release_free_memory();
+
+    // Idle auto-unload watchdog: drops loaded models after `auto_unload_min` minutes of inactivity.
+    {
+        let eng_wd = Arc::clone(&engine);
+        thread::spawn(move || loop {
+            thread::sleep(Duration::from_secs(30));
+            let mut unloaded = false;
+            {
+                let mut eng = eng_wd.lock().unwrap();
+                if eng.cfg.auto_unload_min > 0
+                    && eng.loaded.is_some()
+                    && eng.recording.is_none()
+                    && !eng.transcribing
+                    && eng.last_activity.elapsed()
+                        >= Duration::from_secs(eng.cfg.auto_unload_min as u64 * 60)
+                {
+                    eng.loaded = None;
+                    unloaded = true;
+                    eng.broadcast_state();
+                }
+            }
+            if unloaded {
+                release_free_memory();
+                eprintln!("[tinyasr-dictate] Models auto-unloaded after idle timeout");
+            }
+        });
+    }
 
     let sock = socket_path();
     if let Ok(meta) = fs::symlink_metadata(&sock) {
@@ -4330,16 +5187,23 @@ fn usage() {
 Commands:
   daemon [--models-dir PATH] [--threads N]   Run resident CPU dictation daemon
   watch                                      Stream live JSON events (state/level/preview)
-  start | stop | toggle | cancel             Control push-to-talk recording
+  start [--device NAME] | stop | toggle | cancel
+                                             Control push-to-talk recording
+  read                                       Print last dictation text to stdout
+  unload | load                              Free or warm loaded models in RAM
+  stats                                      Show persistent dictation stats (JSON)
+  doctor [--self-check]                      Check daemon, tools, models, AT-SPI & mics
   lang [code|auto|cycle]                     Show, set, or cycle language/dialect
   langs                                      List installed language codes (JSON)
   models <list|install|sync|verify|remove>   Manage & SHA-256 verify TinyASR language packs (75 languages)
-  set <key> <value>                          Update setting (indicator, glow_color, live_preview, sounds, duck, auto_paste, restore_clipboard, history_enabled, mic, beam)
+  set <key> <value>                          Update setting (indicator, glow_color, live_preview, sounds, sound_style, sound_volume, playback_mode, duck, auto_paste, smart_spacing, confirm_paste, auto_learn, restore_clipboard, history_enabled, auto_unload_min, mic, beam)
+  sound preview <start|stop|cancel>          Preview synthesized chime
   beam [1..8]                                Show or set beam width (default: 4)
   mics                                       List available PipeWire microphones (JSON)
-  vocab <list|add|remove> [phrase]           Manage hotword vocabulary
+  mic <list|favorite|ignore|keep-ready>      Manage favorite/ignored mics & ALSA keep-ready
+  vocab <list|add|remove|pronounce|suggest>  Manage hotwords, aliases & suggestions
   replace <list|add|remove> [...]            Manage find-and-replace rules (from => to)
-  history <list [N]|copy <idx>|clear>        View, copy, or clear dictation history
+  history <list [N]|copy|retry|clear>        View, copy, retry failed, or clear history
   copy-last                                  Copy last dictation to clipboard via daemon (no transcript in argv)
   copy                                       Copy text from stdin to Wayland clipboard (never passes text in argv)
   transcribe <audio_file> [lang]             Transcribe an audio file via daemon
@@ -4372,6 +5236,15 @@ fn main() {
 
     if cmd == "models" {
         if let Err(e) = run_models_cli(&args[1..]) {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    if cmd == "doctor" {
+        let self_check = args.iter().any(|a| a == "--self-check");
+        if let Err(e) = extras::run_doctor(self_check) {
             eprintln!("error: {e}");
             std::process::exit(1);
         }

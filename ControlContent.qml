@@ -219,7 +219,10 @@ Column {
             accent: content.accent
             bordered: true
             selected: !!svc && svc.selectedMic === modelData.name
-            text: (svc && svc.selectedMic === modelData.name ? "● " : "○ ") + String(modelData.label || modelData.name)
+            text: (svc && svc.selectedMic === modelData.name ? "● " : "○ ")
+              + (Boolean(modelData.favorite) ? "★ " : "")
+              + String(modelData.label || modelData.name)
+              + (Boolean(modelData.switches_profile) ? "  [BT·HFP]" : "")
             onClicked: if (svc) svc.setOption("mic", modelData.name)
           }
         }
@@ -313,6 +316,72 @@ Column {
 
       PanelSectionHeader {
         foreground: content.fg
+        text: i18n.t("section.playback")
+      }
+
+      Flow {
+        width: parent.width
+        spacing: Style.space(5)
+        Repeater {
+          model: svc ? svc.playbackModeChoices : []
+          Button {
+            required property var modelData
+            foreground: content.fg
+            accent: content.accent
+            bordered: true
+            selected: !!svc && svc.playbackMode === modelData.id
+            text: modelData.label
+            onClicked: if (svc) svc.setOption("playback_mode", modelData.id)
+          }
+        }
+      }
+
+      PanelSectionHeader {
+        foreground: content.fg
+        text: i18n.t("section.soundStyle")
+      }
+
+      Flow {
+        width: parent.width
+        spacing: Style.space(5)
+        Repeater {
+          model: svc ? svc.soundStyleChoices : []
+          Button {
+            required property var modelData
+            foreground: content.fg
+            accent: content.accent
+            bordered: true
+            selected: !!svc && svc.soundStyle === modelData.id
+            text: modelData.label
+            onClicked: if (svc) svc.setOption("sound_style", modelData.id)
+          }
+        }
+      }
+
+      PanelSectionHeader {
+        foreground: content.fg
+        text: i18n.t("section.autoUnload")
+      }
+
+      Flow {
+        width: parent.width
+        spacing: Style.space(5)
+        Repeater {
+          model: svc ? svc.autoUnloadChoices : []
+          Button {
+            required property var modelData
+            foreground: content.fg
+            accent: content.accent
+            bordered: true
+            selected: !!svc && svc.autoUnloadMin === modelData.val
+            text: modelData.label
+            onClicked: if (svc) svc.setOption("auto_unload_min", String(modelData.val))
+          }
+        }
+      }
+
+      PanelSectionHeader {
+        foreground: content.fg
         text: i18n.t("section.options")
       }
 
@@ -323,7 +392,9 @@ Column {
           model: svc ? [
             { key: "live_preview", label: i18n.t("opt.livePreview"), on: svc.livePreview },
             { key: "sounds", label: i18n.t("opt.sounds"), on: svc.soundsEnabled },
-            { key: "duck", label: i18n.t("opt.duck"), on: svc.duckEnabled },
+            { key: "smart_spacing", label: i18n.t("opt.smartSpacing"), on: svc.smartSpacing },
+            { key: "confirm_paste", label: i18n.t("opt.confirmPaste"), on: svc.confirmPaste },
+            { key: "auto_learn", label: i18n.t("opt.autoLearn"), on: svc.autoLearn },
             { key: "auto_paste", label: i18n.t("opt.autoPaste"), on: svc.autoPaste },
             { key: "restore_clipboard", label: i18n.t("opt.restoreClip"), on: svc.restoreClipboard },
             { key: "history_enabled", label: i18n.t("opt.history"), on: svc.historyEnabled }
@@ -544,6 +615,21 @@ Column {
     }
 
     Text {
+      visible: !!svc && svc.statsDictations > 0
+      width: parent.width
+      textFormat: Text.PlainText
+      text: svc
+        ? i18n.t("stats.summary")
+            .arg(String(svc.statsDictations))
+            .arg(String(svc.statsWords))
+            .arg(String(svc.statsStreak))
+        : ""
+      color: Util.alpha(content.fg, 0.65)
+      font.family: Style.font.family
+      font.pixelSize: Style.font.caption
+    }
+
+    Text {
       visible: !svc || svc.historyList.length === 0
       width: parent.width
       textFormat: Text.PlainText
@@ -584,30 +670,51 @@ Column {
               id: entryCol
               anchors { left: parent.left; right: parent.right; verticalCenter: parent.verticalCenter; margins: Style.space(8) }
               spacing: Style.space(2)
-              Text {
+              RowLayout {
                 width: parent.width
-                textFormat: Text.PlainText
-                text: (svc ? svc.shortBadge(String(modelData.lang || "")) : "") + " · " + Number(modelData.ms || 0) + " ms"
-                color: content.accent
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-                font.bold: true
+                spacing: Style.space(6)
+                Text {
+                  Layout.fillWidth: true
+                  textFormat: Text.PlainText
+                  text: Boolean(modelData.failed)
+                    ? i18n.t("history.failed")
+                    : ((svc ? svc.shortBadge(String(modelData.lang || "")) : "") + " · " + Number(modelData.ms || 0) + " ms")
+                  color: Boolean(modelData.failed) ? "#f87171" : content.accent
+                  font.family: Style.font.family
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                Button {
+                  visible: Boolean(modelData.failed)
+                  foreground: content.fg
+                  accent: content.accent
+                  bordered: true
+                  text: i18n.t("btn.retry")
+                  onClicked: {
+                    if (!svc) return
+                    svc.retryHistoryItem(index)
+                    svc.refreshHistory()
+                  }
+                }
               }
               Text {
                 width: parent.width
                 textFormat: Text.PlainText
-                text: svc ? svc.bidiText(String(modelData.text || "")) : String(modelData.text || "")
+                text: Boolean(modelData.failed)
+                  ? String(modelData.error || i18n.t("history.failed"))
+                  : (svc ? svc.bidiText(String(modelData.text || "")) : String(modelData.text || ""))
                 color: content.fg
                 font.family: Style.font.family
                 font.pixelSize: Style.font.body
                 wrapMode: Text.WordWrap
                 maximumLineCount: 3
                 elide: Text.ElideRight
-                horizontalAlignment: (svc && svc.isRtl(String(modelData.text || ""))) ? Text.AlignRight : Text.AlignLeft
+                horizontalAlignment: (!Boolean(modelData.failed) && svc && svc.isRtl(String(modelData.text || ""))) ? Text.AlignRight : Text.AlignLeft
               }
             }
             MouseArea {
               anchors.fill: parent
+              enabled: !Boolean(modelData.failed)
               cursorShape: Qt.PointingHandCursor
               onClicked: {
                 if (!svc) return

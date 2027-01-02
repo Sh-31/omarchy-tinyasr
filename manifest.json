@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.sh-31.tinyasr",
   "name": "TinyASR Dictation",
-  "version": "1.0.5",
+  "version": "1.1.0",
   "author": "Sh-31",
   "license": "Apache-2.0",
   "description": "Private, zero-VRAM on-device CPU dictation for Omarchy powered by Telegram TinyASR (75 languages), with a live recording overlay, floating control panel, and optional bar/tray access.",

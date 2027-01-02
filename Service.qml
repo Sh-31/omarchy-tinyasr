@@ -39,10 +39,22 @@ Item {
   property string glowColorId: "aurora"  // aurora | theme | ocean | emerald | violet | amber
   property bool livePreview: true
   property bool soundsEnabled: true
+  property string soundStyle: "simple"   // simple | classic | mechanical | off
+  property int soundVolume: 100
   property bool duckEnabled: true
+  property string playbackMode: "duck"   // duck | pause | mute | keep
   property bool autoPaste: true
+  property bool smartSpacing: true
+  property bool confirmPaste: true
+  property bool autoLearn: true
   property bool restoreClipboard: true
   property bool historyEnabled: true
+  property int autoUnloadMin: 0
+  property bool modelsLoaded: true
+  property int statsDictations: 0
+  property int statsWords: 0
+  property int statsTodayWords: 0
+  property int statsStreak: 0
   property string selectedMic: "@DEFAULT_SOURCE@"
   property int vocabCount: 0
   property int replaceCount: 0
@@ -90,6 +102,27 @@ Item {
     { id: "emerald", label: "Emerald", swatch: "#10b981" },
     { id: "violet", label: "Violet", swatch: "#a78bfa" },
     { id: "amber", label: "Amber", swatch: "#f59e0b" }
+  ]
+
+  readonly property var playbackModeChoices: [
+    { id: "duck", label: "Duck" },
+    { id: "pause", label: "Pause" },
+    { id: "mute", label: "Mute" },
+    { id: "keep", label: "Off" }
+  ]
+
+  readonly property var soundStyleChoices: [
+    { id: "simple", label: "Simple" },
+    { id: "classic", label: "Classic" },
+    { id: "mechanical", label: "Mechanical" },
+    { id: "off", label: "Off" }
+  ]
+
+  readonly property var autoUnloadChoices: [
+    { val: 0, label: "Off" },
+    { val: 5, label: "5m" },
+    { val: 10, label: "10m" },
+    { val: 30, label: "30m" }
   ]
 
   signal historyUpdated()
@@ -174,10 +207,21 @@ Item {
     else if (key === "mic") selectedMic = String(val)
     else if (key === "live_preview") livePreview = (val === "on")
     else if (key === "sounds") soundsEnabled = (val === "on")
-    else if (key === "duck") duckEnabled = (val === "on")
-    else if (key === "auto_paste") autoPaste = (val === "on")
+    else if (key === "sound_style") soundStyle = String(val)
+    else if (key === "sound_volume") soundVolume = Number(val)
+    else if (key === "duck") {
+      duckEnabled = (val === "on")
+      playbackMode = duckEnabled ? "duck" : "keep"
+    } else if (key === "playback_mode") {
+      playbackMode = String(val)
+      duckEnabled = (playbackMode === "duck")
+    } else if (key === "auto_paste") autoPaste = (val === "on")
+    else if (key === "smart_spacing") smartSpacing = (val === "on")
+    else if (key === "confirm_paste") confirmPaste = (val === "on")
+    else if (key === "auto_learn") autoLearn = (val === "on")
     else if (key === "restore_clipboard") restoreClipboard = (val === "on")
     else if (key === "history_enabled") historyEnabled = (val === "on")
+    else if (key === "auto_unload_min") autoUnloadMin = Number(val)
     exec(["set", key, String(val)])
   }
   function copyLast() {
@@ -186,6 +230,10 @@ Item {
   function copyHistoryItem(index) {
     var idx = Math.max(0, Math.floor(Number(index)))
     exec(["history", "copy", String(idx)])
+  }
+  function retryHistoryItem(index) {
+    var idx = Math.max(0, Math.floor(Number(index)))
+    exec(["history", "retry", String(idx)])
   }
   function addVocab(phrase) {
     var t = String(phrase || "").trim()
@@ -265,10 +313,22 @@ Item {
         if (ev.glow_color) glowColorId = String(ev.glow_color)
         livePreview = Boolean(ev.live_preview)
         soundsEnabled = Boolean(ev.sounds)
+        if (ev.sound_style) soundStyle = String(ev.sound_style)
+        if (ev.sound_volume !== undefined) soundVolume = Number(ev.sound_volume)
         duckEnabled = Boolean(ev.duck)
+        if (ev.playback_mode) playbackMode = String(ev.playback_mode)
         autoPaste = Boolean(ev.auto_paste)
+        if (ev.smart_spacing !== undefined) smartSpacing = Boolean(ev.smart_spacing)
+        if (ev.confirm_paste !== undefined) confirmPaste = Boolean(ev.confirm_paste)
+        if (ev.auto_learn !== undefined) autoLearn = Boolean(ev.auto_learn)
         restoreClipboard = Boolean(ev.restore_clipboard)
         historyEnabled = Boolean(ev.history_enabled)
+        if (ev.auto_unload_min !== undefined) autoUnloadMin = Number(ev.auto_unload_min)
+        if (ev.models_loaded !== undefined) modelsLoaded = Boolean(ev.models_loaded)
+        if (ev.stats_dictations !== undefined) statsDictations = Number(ev.stats_dictations)
+        if (ev.stats_words !== undefined) statsWords = Number(ev.stats_words)
+        if (ev.stats_today_words !== undefined) statsTodayWords = Number(ev.stats_today_words)
+        if (ev.stats_streak !== undefined) statsStreak = Number(ev.stats_streak)
         selectedMic = String(ev.mic || "@DEFAULT_SOURCE@")
         vocabCount = Number(ev.vocab_count || 0)
         replaceCount = Number(ev.replace_count || 0)

@@ -38,6 +38,7 @@ RUSTFLAGS="${RUSTFLAGS:--C target-cpu=native}" cargo build \
 mkdir -p "${BIN_DIR}" "${SYSTEMD_DIR}"
 install -m 0755 "${SCRIPT_DIR}/daemon/target/release/tinyasr-dictate" "${BIN_DIR}/tinyasr-dictate"
 install -m 0755 "${SCRIPT_DIR}/bin/tinyasr-tray" "${BIN_DIR}/tinyasr-tray"
+install -m 0755 "${SCRIPT_DIR}/bin/tinyasr-atspi" "${BIN_DIR}/tinyasr-atspi"
 install -m 0755 "${SCRIPT_DIR}/bin/omarchy-dictation-tinyasr" "${BIN_DIR}/omarchy-dictation-tinyasr"
 install -m 0755 "${SCRIPT_DIR}/bin/tinyasr-dictation-switch" "${BIN_DIR}/tinyasr-dictation-switch"
 info "Installed binaries to ${BIN_DIR}"
@@ -84,12 +85,17 @@ Next steps:
        omarchy bar put io.github.sh-31.tinyasr --section right
        quickshell ipc -p /usr/share/omarchy/shell call shell toggle io.github.sh-31.tinyasr ""
 
-  4. Optional: Add push-to-talk keybindings to ~/.config/hypr/bindings.lua:
+  4. Optional: Add push-to-talk keybindings to ~/.config/hypr/bindings.lua (Omarchy Lua syntax):
        -- Hold F8 to dictate (release to transcribe & paste)
-       bind  = ", F8, exec, ~/.local/bin/tinyasr-dictate start"
-       bindr = ", F8, exec, ~/.local/bin/tinyasr-dictate stop"
-       -- Cycle language / open TinyASR control panel
-       bind  = "SUPER SHIFT, H, exec, ~/.local/bin/tinyasr-dictate lang cycle"
-       bind  = "SUPER ALT, H, exec, quickshell ipc -p /usr/share/omarchy/shell call shell toggle io.github.sh-31.tinyasr ''"
+       o.bind_hold("F8", "TinyASR push-to-talk (start)", "tinyasr-dictate start", "TinyASR push-to-talk (stop)", "tinyasr-dictate stop")
+       -- Toggle dictation / cycle language / open panel
+       o.bind("SUPER + SHIFT + H", "TinyASR toggle dictation", "tinyasr-dictate toggle")
+       o.bind("SUPER + ALT + H", "TinyASR cycle language", "tinyasr-dictate lang cycle")
+       -- Optional: bind a mouse side button (Mouse5 = mouse:276)
+       o.bind_hold("mouse:276", "TinyASR mouse push-to-talk (start)", "tinyasr-dictate start", "TinyASR mouse push-to-talk (stop)", "tinyasr-dictate stop")
+
+  5. Optional: Check installation health or keep ALSA mics awake:
+       tinyasr-dictate doctor --self-check
+       tinyasr-dictate mic keep-ready on
 
 EOF
