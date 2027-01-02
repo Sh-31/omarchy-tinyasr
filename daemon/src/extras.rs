@@ -21,6 +21,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -48,6 +49,7 @@ impl MprisController {
             .env("LC_ALL", "C")
             .args([
                 "--user",
+                "--timeout=1s",
                 "get-property",
                 service,
                 "/org/mpris/MediaPlayer2",
@@ -69,6 +71,7 @@ impl MprisController {
             .env("LC_ALL", "C")
             .args([
                 "--user",
+                "--timeout=1s",
                 "call",
                 service,
                 "/org/mpris/MediaPlayer2",
@@ -85,7 +88,7 @@ impl MprisController {
     pub fn pause_playing() -> Vec<String> {
         let Ok(out) = Command::new("busctl")
             .env("LC_ALL", "C")
-            .args(["--user", "list", "--no-legend", "--no-pager"])
+            .args(["--user", "--timeout=1s", "list", "--no-legend", "--no-pager"])
             .stdin(Stdio::null())
             .stderr(Stdio::null())
             .output()
@@ -128,6 +131,39 @@ impl MprisController {
 }
 
 // ---------- Active Window & Per-App Paste Shortcuts ----------
+
+/// Returns true for password managers and authentication prompts where AT-SPI inspection
+/// and automatic vocabulary learning must always be skipped.
+pub fn is_sensitive_window_class(class: &str) -> bool {
+    let lc = class.trim().to_ascii_lowercase();
+    if lc.is_empty() {
+        return false;
+    }
+    if matches!(lc.as_str(), "pass" | "gopass" | "passmenu") {
+        return true;
+    }
+    [
+        "keepass",
+        "bitwarden",
+        "1password",
+        "lastpass",
+        "dashlane",
+        "protonpass",
+        "enpass",
+        "seahorse",
+        "pinentry",
+        "askpass",
+        "gcr-prompter",
+        "polkit",
+        "gnome-keyring",
+        "gpg",
+        "vault",
+        "authenticator",
+        "kwallet",
+    ]
+    .iter()
+    .any(|pat| lc.contains(pat))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActiveWindow {
@@ -460,10 +496,40 @@ fn tokenize_words(s: &str) -> Vec<&str> {
         .collect()
 }
 
+fn levenshtein_chars(a: &str, b: &str) -> usize {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    if ac.is_empty() {
+        return bc.len();
+    }
+    if bc.is_empty() {
+        return ac.len();
+    }
+    let mut prev: Vec<usize> = (0..=bc.len()).collect();
+    let mut curr = vec![0usize; bc.len() + 1];
+    for (i, &ca) in ac.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, &cb) in bc.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[bc.len()]
+}
+
+fn contains_token_seq(hay: &[&str], needle: &[&str]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return false;
+    }
+    hay.windows(needle.len())
+        .any(|w| w.iter().zip(needle).all(|(a, b)| a.to_lowercase() == b.to_lowercase()))
+}
+
 fn is_learnable_pair(from: &str, to: &str) -> bool {
     let fc = from.chars().count();
     let tc = to.chars().count();
-    if !(2..=48).contains(&fc) || !(2..=48).contains(&tc) {
+    if !(2..=48).contains(&fc) || !(2..=28).contains(&tc) {
         return false;
     }
     if from.eq_ignore_ascii_case(to) || from == to {
@@ -472,7 +538,36 @@ fn is_learnable_pair(from: &str, to: &str) -> bool {
     if to.chars().all(|c| c.is_ascii_digit() || c == '.') {
         return false;
     }
-    true
+    if to.chars().any(|c| matches!(c, '@' | '/' | '\\' | ':' | '=' | '?' | '&' | '#' | '$' | '%' | '*')) {
+        return false;
+    }
+    if to.chars().filter(|c| c.is_ascii_digit()).count() >= 2 {
+        return false;
+    }
+    let from_lc = from.to_ascii_lowercase();
+    const BLOCKED_FROM: &[&str] = &[
+        "the", "and", "for", "with", "this", "that", "from", "your", "in", "on", "at", "to",
+        "of", "is", "it", "be", "as", "or", "by", "an", "my", "me", "we", "he", "she", "key",
+        "code", "pass", "token", "secret", "pin",
+    ];
+    if BLOCKED_FROM.contains(&from_lc.as_str()) {
+        return false;
+    }
+    let norm_from: String = from
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect();
+    let norm_to: String = to
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .collect();
+    let max_len = norm_from.chars().count().max(norm_to.chars().count());
+    if max_len == 0 {
+        return false;
+    }
+    levenshtein_chars(&norm_from, &norm_to) <= (max_len * 3) / 5
 }
 
 /// Extract small, high-confidence word corrections made right after dictation paste.
@@ -509,13 +604,13 @@ pub fn extract_corrections(
         return Vec::new();
     }
 
-    let pasted_lower = pasted.to_lowercase();
+    let pasted_toks = tokenize_words(pasted);
     let mut out = Vec::new();
 
     if b_mid.len() == a_mid.len() {
         for (f, t) in b_mid.iter().zip(a_mid.iter()) {
             if is_learnable_pair(f, t)
-                && (before_text == pasted || pasted_lower.contains(&f.to_lowercase()))
+                && (before_text == pasted || contains_token_seq(&pasted_toks, &[*f]))
             {
                 out.push(((*f).to_string(), (*t).to_string()));
             }
@@ -525,7 +620,7 @@ pub fn extract_corrections(
         let from_joined = b_mid.join(" ");
         let to = a_mid[0];
         if is_learnable_pair(&from_joined, to)
-            && (before_text == pasted || pasted_lower.contains(&from_joined.to_lowercase()))
+            && (before_text == pasted || contains_token_seq(&pasted_toks, b_mid))
         {
             out.push((from_joined, to.to_string()));
         }
@@ -826,13 +921,18 @@ pub fn decode_wav_16k_mono_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(pcm)
 }
 
-pub fn save_failed_wav(
+/// Write an already-encoded WAV buffer to `dir`, aborting if history is disabled or
+/// `gen_counter` no longer matches `expected_gen`. Caller holds `HISTORY_IO_LOCK` when
+/// racing with `history_enabled=false` clears so an ABA toggle cannot resurrect audio.
+pub fn write_failed_wav_bytes_checked(
     dir: &Path,
     history_enabled: bool,
+    gen_counter: &AtomicU64,
+    expected_gen: u64,
     ts: u64,
-    pcm: &[f32],
+    wav_bytes: &[u8],
 ) -> Option<String> {
-    if !history_enabled {
+    if !history_enabled || gen_counter.load(Ordering::SeqCst) != expected_gen {
         return None;
     }
     ensure_private_dir(dir).ok()?;
@@ -840,9 +940,11 @@ pub fn save_failed_wav(
     if !is_valid_failed_audio_name(&fname) {
         return None;
     }
+    if gen_counter.load(Ordering::SeqCst) != expected_gen {
+        return None;
+    }
     let path = dir.join(&fname);
-    let bytes = encode_wav_16k_mono(pcm);
-    write_private_file_atomic(&path, &bytes).ok()?;
+    write_private_file_atomic(&path, wav_bytes).ok()?;
 
     // Keep at most 10 newest failed recordings.
     let mut wavs: Vec<String> = fs::read_dir(dir)
@@ -859,6 +961,21 @@ pub fn save_failed_wav(
         let _ = fs::remove_file(dir.join(oldest));
     }
     Some(fname)
+}
+
+#[cfg(test)]
+pub fn save_failed_wav(
+    dir: &Path,
+    history_enabled: bool,
+    ts: u64,
+    pcm: &[f32],
+) -> Option<String> {
+    if !history_enabled {
+        return None;
+    }
+    let hist_gen = AtomicU64::new(0);
+    let bytes = encode_wav_16k_mono(pcm);
+    write_failed_wav_bytes_checked(dir, history_enabled, &hist_gen, 0, ts, &bytes)
 }
 
 pub fn clear_failed_audio_dir(dir: &Path) {
@@ -957,7 +1074,17 @@ pub fn suggest_vocab_terms(existing: &[String]) -> Vec<String> {
                 continue;
             }
             scanned += 1;
-            if let Ok(content) = fs::read_to_string(&p) {
+            let content = OpenOptions::new()
+                .read(true)
+                .custom_flags(crate::LINUX_O_NOFOLLOW)
+                .open(&p)
+                .ok()
+                .and_then(|f| {
+                    let mut buf = Vec::new();
+                    f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+                    String::from_utf8(buf).ok()
+                });
+            if let Some(content) = content {
                 for line in content.lines() {
                     if let Some(name) = line.strip_prefix("Name=") {
                         let name = name.trim();
@@ -1450,5 +1577,63 @@ mod tests {
         assert_eq!(wavs.last().map(String::as_str), Some("1798852011.wav"));
         clear_failed_audio_dir(&dir);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn write_failed_wav_bytes_checked_aborts_on_generation_mismatch() {
+        let dir = crate::runtime_dir().join(format!("tinyasr-failed-gen-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let hist_gen = AtomicU64::new(0);
+        let expected_gen = hist_gen.load(Ordering::SeqCst);
+        let bytes = encode_wav_16k_mono(&[0.1f32, -0.1, 0.2, -0.2]);
+        // Simulate history disable (bumping generation) followed by re-enable before commit.
+        hist_gen.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            write_failed_wav_bytes_checked(&dir, true, &hist_gen, expected_gen, 1798852028, &bytes),
+            None
+        );
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn extract_corrections_rejects_secrets_stopwords_and_unrelated_substitutions() {
+        assert!(extract_corrections(
+            "use key here",
+            "use key here",
+            "use sk-secret123 here"
+        )
+        .is_empty());
+        assert!(extract_corrections(
+            "send note now",
+            "send note now",
+            "send user@example.com now"
+        )
+        .is_empty());
+        assert!(extract_corrections(
+            "hello world",
+            "hello world",
+            "completely world"
+        )
+        .is_empty());
+        // Substring of pasted word ("in" inside "plugin") must not match as a separate token.
+        assert!(extract_corrections(
+            "nice plugin",
+            "other in here",
+            "other on here"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn sensitive_window_class_denylist() {
+        assert!(is_sensitive_window_class("org.keepassxc.KeePassXC"));
+        assert!(is_sensitive_window_class("Bitwarden"));
+        assert!(is_sensitive_window_class("1Password"));
+        assert!(is_sensitive_window_class("pinentry-gtk-2"));
+        assert!(is_sensitive_window_class("pass"));
+        assert!(!is_sensitive_window_class("brave-browser"));
+        assert!(!is_sensitive_window_class("foot"));
+        assert!(!is_sensitive_window_class("code"));
+        assert!(!is_sensitive_window_class("compass"));
     }
 }

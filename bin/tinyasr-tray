@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -P
 """Lightweight SystemTray (StatusNotifierItem) companion for TinyASR Dictation.
 
 Renders a crisp microphone icon inside Omarchy's Tray Drawer (reysu.tray or stock

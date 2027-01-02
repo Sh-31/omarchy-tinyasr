@@ -46,7 +46,7 @@ Item {
   property bool autoPaste: true
   property bool smartSpacing: true
   property bool confirmPaste: true
-  property bool autoLearn: true
+  property bool autoLearn: false
   property bool restoreClipboard: true
   property bool historyEnabled: true
   property int autoUnloadMin: 0
@@ -248,6 +248,8 @@ Item {
   function clearHistory() {
     exec(["history", "clear"])
     historyList = []
+    lastText = ""
+    previewText = ""
   }
   function startDaemon() {
     Quickshell.execDetached(["tinyasr-dictation-switch", "tinyasr"])
@@ -363,6 +365,10 @@ Item {
           }
           historyUpdated()
         } else {
+          if (!historyEnabled) {
+            previewText = ""
+            previewLang = ""
+          }
           if (!doneHideTimer.running) {
             phase = nextPhase
             overlayShown = false

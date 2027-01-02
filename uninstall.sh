@@ -21,8 +21,10 @@ rm -f \
   "${SYSTEMD_DIR}/tinyasr-dictate.service" \
   "${BIN_DIR}/tinyasr-dictate" \
   "${BIN_DIR}/tinyasr-tray" \
+  "${BIN_DIR}/tinyasr-atspi" \
   "${BIN_DIR}/omarchy-dictation-tinyasr" \
-  "${BIN_DIR}/tinyasr-dictation-switch"
+  "${BIN_DIR}/tinyasr-dictation-switch" \
+  "${XDG_CONFIG_HOME:-${HOME}/.config}/wireplumber/wireplumber.conf.d/tinyasr-keep-inputs-ready.conf"
 
 if command -v systemctl >/dev/null 2>&1; then
   systemctl --user daemon-reload 2>/dev/null || true

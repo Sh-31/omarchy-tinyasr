@@ -41,6 +41,7 @@ case "$cmd" in
       hyprctl reload >/dev/null 2>&1 || true
     fi
     systemctl --user disable --now tinyasr-dictate.service 2>/dev/null || true
+    systemctl --user disable --now tinyasr-tray.service 2>/dev/null || true
     systemctl --user enable --now superwhisper.service
     echo "Switched dictation back to: superwhisper"
     notify "Dictation → Superwhisper" "Superwhisper restored"

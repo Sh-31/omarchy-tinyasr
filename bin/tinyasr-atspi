@@ -1,4 +1,4 @@
-#!/usr/bin/python3
+#!/usr/bin/python3 -P
 """Bounded AT-SPI helper for TinyASR Dictation.
 
 Subcommands (always reads one JSON object from stdin, never transcripts in argv):
@@ -125,8 +125,11 @@ def find_focused_nodes(Atspi, root_pid, deadline, node_limit=800):
     except Exception:
         return False, [], False, False
 
+    pending = []
+    truncated = False
     for i in range(app_count):
         if time.monotonic() >= deadline:
+            truncated = True
             break
         try:
             app = desktop.get_child_at_index(i)
@@ -157,7 +160,7 @@ def find_focused_nodes(Atspi, root_pid, deadline, node_limit=800):
                     continue
                 state = node.get_state_set()
                 if state.contains(Atspi.StateType.FOCUSED) and node is not app:
-                    if role == Atspi.Role.PASSWORD_TEXT:
+                    if is_private_node(Atspi, node):
                         private = True
                         return exposes, [], other, True
                     if state.contains(Atspi.StateType.EDITABLE) and node.is_text():
@@ -169,11 +172,30 @@ def find_focused_nodes(Atspi, root_pid, deadline, node_limit=800):
                     pending.append(node.get_child_at_index(j))
             except Exception:
                 continue
+        if pending:
+            truncated = True
 
+    if truncated:
+        return exposes, [], False, private
     return exposes, editable, other, private
 
 
+def is_private_node(Atspi, node):
+    try:
+        if node.get_role() == Atspi.Role.PASSWORD_TEXT:
+            return True
+        state = node.get_state_set()
+        protected = getattr(Atspi.StateType, "PROTECTED", None)
+        if protected is not None and state.contains(protected):
+            return True
+    except Exception:
+        return True
+    return False
+
+
 def own_text(Atspi, node, max_chars=65536):
+    if is_private_node(Atspi, node):
+        return None
     try:
         t = node.get_text_iface()
         n = t.get_character_count()
@@ -186,6 +208,8 @@ def own_text(Atspi, node, max_chars=65536):
 
 def read_node_text(Atspi, node, deadline):
     """Reads text from plain fields or Chromium/Electron rich editors with \\ufffc children."""
+    if is_private_node(Atspi, node):
+        return None, False
     text = own_text(Atspi, node)
     if text is None:
         return None, False
@@ -204,6 +228,8 @@ def read_node_text(Atspi, node, deadline):
         try:
             cur = pending.pop(0)
             seen += 1
+            if is_private_node(Atspi, cur):
+                return None, False
             ctext = own_text(Atspi, cur)
             if ctext is None:
                 cut = True
@@ -262,6 +288,8 @@ def cmd_cursor(req):
         return out({"ok": False})
 
     node = best[1]
+    if is_private_node(Atspi, node):
+        return out({"ok": False, "private": True})
     try:
         t = node.get_text_iface()
         n = t.get_character_count()

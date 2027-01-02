@@ -10,6 +10,7 @@ Restart=on-failure
 RestartSec=2
 Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin
 Environment=MALLOC_ARENA_MAX=2
+UMask=0077
 
 [Install]
 WantedBy=graphical-session.target

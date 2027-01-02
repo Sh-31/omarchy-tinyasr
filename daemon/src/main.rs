@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -205,7 +205,12 @@ fn json_escape(s: &str) -> String {
 }
 
 fn sanitize_single_line(s: &str) -> String {
-    s.replace(['\r', '\n', '\t'], " ").trim().to_string()
+    s.replace(['\r', '\n', '\t'], " ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 fn spawn_and_reap(mut cmd: Command) {
@@ -232,10 +237,27 @@ fn command_in_path(name: &str) -> bool {
     false
 }
 
+fn current_euid() -> u32 {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid() has no preconditions and cannot fail on POSIX systems.
+    unsafe { geteuid() }
+}
+
 fn ensure_private_dir(path: &Path) -> Result<(), String> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err(format!("refusing symlink directory {}", path.display()));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(format!("refusing non-directory {}", path.display()));
+        }
+        if meta.uid() != current_euid() {
+            return Err(format!(
+                "refusing directory {} owned by another user",
+                path.display()
+            ));
         }
     }
     DirBuilder::new()
@@ -243,7 +265,16 @@ fn ensure_private_dir(path: &Path) -> Result<(), String> {
         .mode(0o700)
         .create(path)
         .map_err(|e| format!("cannot create {}: {e}", path.display()))?;
-    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != current_euid() {
+        return Err(format!(
+            "refusing unsafe directory {} after create",
+            path.display()
+        ));
+    }
+    fs::set_permissions(path, fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("cannot chmod 0700 {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -1329,7 +1360,7 @@ impl Default for ConfigState {
             auto_paste: true,
             smart_spacing: true,
             confirm_paste: true,
-            auto_learn: true,
+            auto_learn: false,
             restore_clipboard: true,
             history_enabled: true,
             auto_unload_min: 0,
@@ -1604,9 +1635,19 @@ fn apply_replacements_with(text: &str, rules: &[(String, String)]) -> String {
                         .zip(&needle)
                         .all(|(a, b)| a.to_ascii_lowercase() == *b)
                 {
-                    out.push_str(to);
-                    i += nlen;
-                } else if let Some(ch) = result[i..].chars().next() {
+                    let need_left = needle[0].is_ascii_alphanumeric();
+                    let need_right = needle[nlen - 1].is_ascii_alphanumeric();
+                    let left_ok = !need_left || i == 0 || !hay[i - 1].is_ascii_alphanumeric();
+                    let right_ok = !need_right
+                        || i + nlen == hay.len()
+                        || !hay[i + nlen].is_ascii_alphanumeric();
+                    if left_ok && right_ok {
+                        out.push_str(to);
+                        i += nlen;
+                        continue;
+                    }
+                }
+                if let Some(ch) = result[i..].chars().next() {
                     out.push(ch);
                     i += ch.len_utf8();
                 } else {
@@ -1621,7 +1662,12 @@ fn apply_replacements_with(text: &str, rules: &[(String, String)]) -> String {
     result
 }
 
-fn append_history(lang: &str, dur_s: f32, ms: u128, text: &str) {
+static HISTORY_GEN: AtomicU64 = AtomicU64::new(0);
+static HISTORY_IO_LOCK: Mutex<()> = Mutex::new(());
+static LEARN_GEN: AtomicU64 = AtomicU64::new(0);
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+fn append_history_locked(lang: &str, dur_s: f32, ms: u128, text: &str) {
     let _ = ensure_private_dir(&data_dir());
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1649,7 +1695,7 @@ fn append_history(lang: &str, dur_s: f32, ms: u128, text: &str) {
     let _ = write_private_file_atomic(&hpath, content.as_bytes());
 }
 
-fn append_failed_history(ts: u64, dur_s: f32, error: &str, audio_file: &str) {
+fn append_failed_history_locked(ts: u64, dur_s: f32, error: &str, audio_file: &str) {
     let _ = ensure_private_dir(&data_dir());
     let line = format!(
         "{{\"ts\":{},\"lang\":\"\",\"dur\":{:.2},\"ms\":0,\"text\":\"\",\"failed\":true,\"error\":\"{}\",\"audio\":\"{}\"}}",
@@ -1854,7 +1900,11 @@ struct DuckedStream {
 struct PendingRestore {
     orig_vols: Vec<u32>,
     duck_vols: Vec<u32>,
+    created_at: Instant,
 }
+
+const PENDING_RESTORE_TTL: Duration = Duration::from_secs(30 * 60);
+const PENDING_RESTORE_MAX: usize = 32;
 
 fn parse_volume_line(rest: &str) -> Vec<u32> {
     let mut vols = Vec::new();
@@ -2110,8 +2160,40 @@ enum PlaybackAction {
 struct MediaDuckState {
     recording_active: bool,
     pending: HashMap<String, PendingRestore>,
-    pending_unmute: HashSet<String>,
+    pending_unmute: HashMap<String, Instant>,
     watcher_running: bool,
+}
+
+impl MediaDuckState {
+    fn prune(&mut self) {
+        let now = Instant::now();
+        self.pending
+            .retain(|_, v| now.duration_since(v.created_at) < PENDING_RESTORE_TTL);
+        self.pending_unmute
+            .retain(|_, ts| now.duration_since(*ts) < PENDING_RESTORE_TTL);
+        while self.pending.len() > PENDING_RESTORE_MAX {
+            let Some(oldest_key) = self
+                .pending
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.pending.remove(&oldest_key);
+        }
+        while self.pending_unmute.len() > PENDING_RESTORE_MAX {
+            let Some(oldest_key) = self
+                .pending_unmute
+                .iter()
+                .min_by_key(|(_, ts)| **ts)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.pending_unmute.remove(&oldest_key);
+        }
+    }
 }
 
 struct MediaDuckManager {
@@ -2124,7 +2206,7 @@ impl MediaDuckManager {
             state: Mutex::new(MediaDuckState {
                 recording_active: false,
                 pending: HashMap::new(),
-                pending_unmute: HashSet::new(),
+                pending_unmute: HashMap::new(),
                 watcher_running: false,
             }),
         }
@@ -2165,7 +2247,7 @@ impl MediaDuckManager {
                 if si
                     .restore_key
                     .as_deref()
-                    .is_some_and(|k| pending_unmute_snap.contains(k))
+                    .is_some_and(|k| pending_unmute_snap.contains_key(k))
                 {
                     muted.push(MutedStream {
                         id: si.id,
@@ -2225,7 +2307,7 @@ impl MediaDuckManager {
                 }
             }
         }
-        for k in &existing_pending {
+        for k in existing_pending.keys() {
             if !restored_keys.contains(k) {
                 key_candidates.push(k.clone());
             }
@@ -2264,11 +2346,12 @@ impl MediaDuckManager {
                 if !restored_ids.contains(&m.id) {
                     if let Some(k) = m.restore_key {
                         if !restored_keys.contains(&k) {
-                            st.pending_unmute.insert(k);
+                            st.pending_unmute.entry(k).or_insert_with(Instant::now);
                         }
                     }
                 }
             }
+            st.prune();
             if (!st.pending.is_empty() || !st.pending_unmute.is_empty()) && !st.watcher_running {
                 st.watcher_running = true;
                 true
@@ -2422,11 +2505,13 @@ impl MediaDuckManager {
                             st.pending.entry(k).or_insert(PendingRestore {
                                 orig_vols: d.orig_vols,
                                 duck_vols: d.duck_vols,
+                                created_at: Instant::now(),
                             });
                         }
                     }
                 }
             }
+            st.prune();
             if (!st.pending.is_empty() || !st.pending_unmute.is_empty()) && !st.watcher_running {
                 st.watcher_running = true;
                 true
@@ -2442,7 +2527,8 @@ impl MediaDuckManager {
 
     fn try_restore_pending_live(&self) -> bool {
         let (snap_vol, snap_mute) = {
-            let st = self.state.lock().unwrap();
+            let mut st = self.state.lock().unwrap();
+            st.prune();
             if st.recording_active {
                 return !st.pending.is_empty() || !st.pending_unmute.is_empty();
             }
@@ -2475,7 +2561,7 @@ impl MediaDuckManager {
         }
 
         let mut resolved_mute = Vec::new();
-        for key in &snap_mute {
+        for key in snap_mute.keys() {
             let matching: Vec<&SinkInputInfo> = live
                 .iter()
                 .filter(|si| si.restore_key.as_deref() == Some(key.as_str()))
@@ -2770,7 +2856,11 @@ fn wl_copy_text(text: &str) -> Result<(), String> {
     wl_copy_bytes(None, text.as_bytes())
 }
 
-fn run_command_stdout_bounded(mut cmd: Command, max_bytes: u64) -> Option<Vec<u8>> {
+fn run_command_stdout_bounded_timeout(
+    mut cmd: Command,
+    max_bytes: u64,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
     let mut child = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -2778,18 +2868,55 @@ fn run_command_stdout_bounded(mut cmd: Command, max_bytes: u64) -> Option<Vec<u8
         .spawn()
         .ok()?;
     let mut stdout = child.stdout.take()?;
-    let mut out = Vec::new();
-    let res = copy_bounded_stream(&mut stdout, &mut out, max_bytes);
-    if res.is_err() {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    }
-    let status = child.wait().ok()?;
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let res = copy_bounded_stream(&mut stdout, &mut out, max_bytes);
+        let _ = tx.send(res.map(|_| out));
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    let rem = deadline.saturating_duration_since(Instant::now());
+    let data = rx
+        .recv_timeout(rem.max(Duration::from_millis(100)))
+        .ok()?
+        .ok()?;
     if !status.success() {
         return None;
     }
-    Some(out)
+    Some(data)
+}
+
+fn run_command_stdout_bounded(cmd: Command, max_bytes: u64) -> Option<Vec<u8>> {
+    run_command_stdout_bounded_timeout(cmd, max_bytes, Duration::from_millis(1500))
+}
+
+fn is_sensitive_clipboard_types(types: &[&str]) -> bool {
+    types.iter().any(|t| {
+        let lc = t.trim().to_ascii_lowercase();
+        lc == "x-kde-passwordmanagerhint"
+            || lc == "application/x-qt-password"
+            || lc == "application/x-password"
+            || lc.contains("password")
+            || lc.contains("secret")
+    })
 }
 
 fn read_clipboard_text() -> Option<String> {
@@ -2805,6 +2932,10 @@ fn snapshot_clipboard() -> Option<(String, Vec<u8>)> {
     let types_bytes = run_command_stdout_bounded(types_cmd, 64 * 1024)?;
     let types_str = String::from_utf8_lossy(&types_bytes);
     let types: Vec<&str> = types_str.lines().map(str::trim).filter(|s| !s.is_empty()).collect();
+
+    if is_sensitive_clipboard_types(&types) {
+        return None;
+    }
 
     let chosen_mime = if types.contains(&"image/png") {
         "image/png"
@@ -2837,7 +2968,10 @@ fn copy_and_paste(
     chars_before: Option<usize>,
 ) -> Result<extras::PasteCheck, String> {
     let paste_id = PASTE_GEN.fetch_add(1, Ordering::SeqCst) + 1;
-    let prev_clip = if auto_paste && restore_clipboard {
+    let prev_clip = if auto_paste
+        && restore_clipboard
+        && !active_win.is_some_and(|w| extras::is_sensitive_window_class(&w.class))
+    {
         snapshot_clipboard()
     } else {
         None
@@ -2853,20 +2987,35 @@ fn copy_and_paste(
     let paste_args = active_win
         .map(|w| extras::paste_args_for_class(&w.class))
         .unwrap_or(&["dispatch", "o.universal_paste"]);
-    let _ = Command::new("hyprctl")
-        .args(paste_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let mut hypr_cmd = Command::new("hyprctl");
+    hypr_cmd.args(paste_args);
+    let dispatch_ok = run_command_stdout_bounded_timeout(
+        hypr_cmd,
+        64 * 1024,
+        Duration::from_millis(1500),
+    )
+    .is_some_and(|out| {
+        let s = String::from_utf8_lossy(&out);
+        s.trim().eq_ignore_ascii_case("ok")
+    });
+    if !dispatch_ok {
+        notify(
+            "TinyASR",
+            "Paste dispatch failed — text kept in clipboard",
+            3200,
+        );
+        return Ok(extras::PasteCheck::Missing);
+    }
 
     let mut check = extras::PasteCheck::Unknown;
     let mut waited_ms = 0u64;
     if confirm_paste {
         if let Some(win) = active_win {
-            thread::sleep(Duration::from_millis(180));
-            waited_ms = 180;
-            check = extras::atspi_confirm_paste(win.pid, text, chars_before);
+            if !extras::is_sensitive_window_class(&win.class) {
+                thread::sleep(Duration::from_millis(180));
+                waited_ms = 180;
+                check = extras::atspi_confirm_paste(win.pid, text, chars_before);
+            }
         }
     }
 
@@ -2877,6 +3026,11 @@ fn copy_and_paste(
             "Paste not confirmed — text kept in clipboard",
             3200,
         );
+        return Ok(check);
+    }
+
+    if confirm_paste && check != extras::PasteCheck::Landed {
+        // Confirmation was requested but unavailable (Unknown); preserve dictated text in clipboard.
         return Ok(check);
     }
 
@@ -3722,12 +3876,15 @@ struct Engine {
     broadcaster: Broadcaster,
     phase: String,
     transcribing: bool,
+    cancelling: bool,
     last_activity: Instant,
     last_detected_lang: String,
     last_text: String,
     last_lang: String,
     last_ms: u128,
     last_dur: f32,
+    recording_history_gen: u64,
+    recording_history_enabled: bool,
 }
 
 impl Engine {
@@ -3786,12 +3943,15 @@ impl Engine {
             broadcaster: Broadcaster::new(),
             phase: "idle".to_string(),
             transcribing: false,
+            cancelling: false,
             last_activity: Instant::now(),
             last_detected_lang: default_lang,
             last_text: String::new(),
             last_lang: String::new(),
             last_ms: 0,
             last_dur: 0.0,
+            recording_history_gen: 0,
+            recording_history_enabled: false,
         })
     }
 
@@ -4016,7 +4176,7 @@ fn handle_start(eng: &mut Engine, device_override: Option<&str>) -> String {
     if eng.recording.is_some() {
         return "ALREADY_RECORDING\n".to_string();
     }
-    if eng.transcribing {
+    if eng.transcribing || eng.cancelling {
         return "BUSY transcribing\n".to_string();
     }
     eng.last_activity = Instant::now();
@@ -4041,6 +4201,9 @@ fn handle_start(eng: &mut Engine, device_override: Option<&str>) -> String {
         Arc::clone(&eng.ducker),
     ) {
         Ok(rec) => {
+            LEARN_GEN.fetch_add(1, Ordering::SeqCst);
+            eng.recording_history_gen = HISTORY_GEN.load(Ordering::SeqCst);
+            eng.recording_history_enabled = eng.cfg.history_enabled;
             eng.recording = Some(rec);
             eng.phase = "recording".to_string();
             eng.broadcast_state();
@@ -4060,33 +4223,47 @@ fn handle_start(eng: &mut Engine, device_override: Option<&str>) -> String {
     }
 }
 
-fn save_failed_dictation(eng_bg: &Arc<Mutex<Engine>>, pcm: &[f32], dur_s: f32, err: &str) {
-    if pcm.len() < 2400 {
+fn save_failed_dictation(
+    eng_bg: &Arc<Mutex<Engine>>,
+    pcm: &[f32],
+    dur_s: f32,
+    err: &str,
+    expected_history_gen: u64,
+    rec_hist_enabled: bool,
+) {
+    if pcm.len() < 2400 || !rec_hist_enabled {
         return;
     }
-    let history_enabled = eng_bg.lock().unwrap().cfg.history_enabled;
-    if !history_enabled {
+    if HISTORY_GEN.load(Ordering::SeqCst) != expected_history_gen
+        || !eng_bg.lock().unwrap().cfg.history_enabled
+    {
         return;
     }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let dir = extras::failed_audio_dir();
-    let Some(fname) = extras::save_failed_wav(&dir, history_enabled, ts, pcm) else {
-        return;
-    };
+    // Encode in memory first; check history_enabled + generation under lock before touching disk.
+    let wav_bytes = extras::encode_wav_16k_mono(pcm);
     let eng = eng_bg.lock().unwrap();
-    if eng.cfg.history_enabled {
-        append_failed_history(ts, dur_s, err, &fname);
-    } else {
-        // History was turned off while encoding; remove the file immediately.
-        let _ = fs::remove_file(dir.join(&fname));
+    let _io = HISTORY_IO_LOCK.lock().unwrap();
+    if !eng.cfg.history_enabled || HISTORY_GEN.load(Ordering::SeqCst) != expected_history_gen {
+        return;
+    }
+    if let Some(fname) = extras::write_failed_wav_bytes_checked(
+        &extras::failed_audio_dir(),
+        eng.cfg.history_enabled,
+        &HISTORY_GEN,
+        expected_history_gen,
+        ts,
+        &wav_bytes,
+    ) {
+        append_failed_history_locked(ts, dur_s, err, &fname);
     }
 }
 
 fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
-    let (rec, cfg, loaded_opt, hotwords, replacements, last_det, sounds, broadcaster) = {
+    let (rec, cfg, loaded_opt, hotwords, replacements, last_det, sounds, broadcaster, expected_history_gen, rec_hist_enabled) = {
         let mut eng = engine_arc.lock().unwrap();
         let Some(rec) = eng.recording.take() else {
             return "NOT_RECORDING\n".to_string();
@@ -4104,6 +4281,8 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
             eng.last_detected_lang.clone(),
             eng.sounds.clone(),
             eng.broadcaster.clone(),
+            eng.recording_history_gen,
+            eng.recording_history_enabled,
         )
     };
 
@@ -4134,7 +4313,14 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                     lm
                 }
                 Err(e) => {
-                    save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
+                    save_failed_dictation(
+                        &eng_bg,
+                        &pcm,
+                        dur_s,
+                        &e,
+                        expected_history_gen,
+                        rec_hist_enabled && cfg.history_enabled,
+                    );
                     let mut eng = eng_bg.lock().unwrap();
                     eng.transcribing = false;
                     eng.phase = "idle".to_string();
@@ -4148,7 +4334,14 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 match res {
                     Ok(lm) => lm,
                     Err(e) => {
-                        save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
+                        save_failed_dictation(
+                            &eng_bg,
+                            &pcm,
+                            dur_s,
+                            &e,
+                            expected_history_gen,
+                            rec_hist_enabled && cfg.history_enabled,
+                        );
                         let mut eng = eng_bg.lock().unwrap();
                         eng.transcribing = false;
                         eng.phase = "idle".to_string();
@@ -4219,7 +4412,10 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 } else {
                     None
                 };
-                let cursor_ctx = if cfg.auto_paste && cfg.smart_spacing {
+                let is_sensitive_win = active_win
+                    .as_ref()
+                    .is_some_and(|w| extras::is_sensitive_window_class(&w.class));
+                let cursor_ctx = if cfg.auto_paste && cfg.smart_spacing && !is_sensitive_win {
                     active_win.as_ref().and_then(|w| extras::atspi_cursor(w.pid))
                 } else {
                     None
@@ -4242,22 +4438,31 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                     Err(e) => {
                         let save_text = {
                             let mut eng = eng_bg.lock().unwrap();
-                            let save_text = cfg.history_enabled && eng.cfg.history_enabled;
+                            let _io = HISTORY_IO_LOCK.lock().unwrap();
+                            let save_text = rec_hist_enabled
+                                && cfg.history_enabled
+                                && eng.cfg.history_enabled
+                                && HISTORY_GEN.load(Ordering::SeqCst) == expected_history_gen;
                             eng.transcribing = false;
                             eng.last_activity = Instant::now();
                             eng.phase = "idle".to_string();
                             if save_text {
+                                append_history_locked(&lang, dur_s, ms, &text);
                                 eng.last_text = text.clone();
                                 eng.last_lang = lang.clone();
                                 eng.last_detected_lang = lang.clone();
                                 eng.last_ms = ms;
                                 eng.last_dur = dur_s;
+                            } else {
+                                eng.last_text.clear();
+                                eng.last_lang.clear();
+                                eng.last_ms = 0;
+                                eng.last_dur = 0.0;
                             }
                             eng.broadcast_state();
                             save_text
                         };
                         if save_text {
-                            append_history(&lang, dur_s, ms, &text);
                             notify(
                                 "TinyASR Paste Error",
                                 &format!("{e} (text saved to history)"),
@@ -4270,45 +4475,71 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                     }
                 };
 
-                let save_hist = cfg.history_enabled && eng_bg.lock().unwrap().cfg.history_enabled;
-                if save_hist {
-                    append_history(&lang, dur_s, ms, &text);
-                }
-
-                {
+                let save_hist = {
                     let mut eng = eng_bg.lock().unwrap();
+                    let _io = HISTORY_IO_LOCK.lock().unwrap();
+                    let save_hist = rec_hist_enabled
+                        && cfg.history_enabled
+                        && eng.cfg.history_enabled
+                        && HISTORY_GEN.load(Ordering::SeqCst) == expected_history_gen;
+                    if save_hist {
+                        append_history_locked(&lang, dur_s, ms, &text);
+                        eng.last_text = text.clone();
+                        eng.last_lang = lang.clone();
+                        eng.last_ms = ms;
+                        eng.last_dur = dur_s;
+                    } else {
+                        eng.last_text.clear();
+                        eng.last_lang.clear();
+                        eng.last_ms = 0;
+                        eng.last_dur = 0.0;
+                    }
                     eng.transcribing = false;
                     eng.last_activity = Instant::now();
-                    eng.last_text = text.clone();
-                    eng.last_lang = lang.clone();
                     eng.last_detected_lang = lang.clone();
-                    eng.last_ms = ms;
-                    eng.last_dur = dur_s;
                     eng.stats.record(dur_s, &text);
                     eng.phase = "done".to_string();
                     eng.broadcast_state();
                     eng.phase = "idle".to_string();
-                }
+                    save_hist
+                };
 
-                // Auto-learn small user corrections right after paste lands in an accessible editor.
-                if cfg.auto_learn && paste_check == extras::PasteCheck::Landed {
+                // Auto-learn small user corrections right after paste lands in a non-sensitive editor.
+                if cfg.auto_learn
+                    && save_hist
+                    && paste_check == extras::PasteCheck::Landed
+                    && !is_sensitive_win
+                {
                     if let Some(win) = active_win {
                         let eng_learn = Arc::clone(&eng_bg);
                         let pasted_snap = text.clone();
+                        let learn_gen = LEARN_GEN.load(Ordering::SeqCst);
                         thread::spawn(move || {
                             let Some((before, after)) =
                                 extras::atspi_watch_edits(&win, &pasted_snap, 12)
                             else {
                                 return;
                             };
+                            if LEARN_GEN.load(Ordering::SeqCst) != learn_gen
+                                || HISTORY_GEN.load(Ordering::SeqCst) != expected_history_gen
+                            {
+                                return;
+                            }
                             let corrections =
                                 extras::extract_corrections(&pasted_snap, &before, &after);
                             if corrections.is_empty() {
                                 return;
                             }
-                            let mut learned = Vec::new();
+                            let mut learned_count = 0usize;
                             {
                                 let mut eng = eng_learn.lock().unwrap();
+                                if !eng.cfg.auto_learn
+                                    || !eng.cfg.history_enabled
+                                    || LEARN_GEN.load(Ordering::SeqCst) != learn_gen
+                                    || HISTORY_GEN.load(Ordering::SeqCst) != expected_history_gen
+                                {
+                                    return;
+                                }
                                 let mut hw_dirty = false;
                                 let mut rep_dirty = false;
                                 for (from, to) in corrections {
@@ -4329,7 +4560,7 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                                     {
                                         eng.replacements.push((from.clone(), to.clone()));
                                         rep_dirty = true;
-                                        learned.push(format!("{from} → {to}"));
+                                        learned_count += 1;
                                     }
                                 }
                                 if hw_dirty {
@@ -4342,10 +4573,10 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                                     eng.broadcast_state();
                                 }
                             }
-                            if !learned.is_empty() {
+                            if learned_count > 0 {
                                 notify(
-                                    "TinyASR Learned Correction",
-                                    &learned.join(", "),
+                                    "TinyASR Vocabulary",
+                                    &format!("Learned {learned_count} vocabulary update(s)"),
                                     2800,
                                 );
                             }
@@ -4354,17 +4585,27 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 }
 
                 if !broadcaster.has_clients() || cfg.indicator == "off" {
-                    let preview: String = text.chars().take(90).collect();
-                    let suffix = if text.chars().count() > 90 { "…" } else { "" };
+                    let body = if cfg.auto_paste {
+                        "Dictation pasted"
+                    } else {
+                        "Dictation copied to clipboard"
+                    };
                     notify(
                         &format!("✓ TinyASR ({}, {:.1}s → {} ms)", lang, dur_s, ms),
-                        &format!("{preview}{suffix}"),
+                        body,
                         2600,
                     );
                 }
             }
             Err(e) => {
-                save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
+                save_failed_dictation(
+                    &eng_bg,
+                    &pcm,
+                    dur_s,
+                    &e,
+                    expected_history_gen,
+                    rec_hist_enabled && cfg.history_enabled,
+                );
                 let mut eng = eng_bg.lock().unwrap();
                 eng.transcribing = false;
                 eng.last_activity = Instant::now();
@@ -4378,15 +4619,34 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
     "OK transcribing\n".to_string()
 }
 
-fn handle_cancel(eng: &mut Engine) -> String {
-    if let Some(rec) = eng.recording.take() {
+fn handle_cancel(engine_arc: &Arc<Mutex<Engine>>) -> String {
+    let rec_opt = {
+        let mut eng = engine_arc.lock().unwrap();
+        let rec = eng.recording.take();
+        if rec.is_some() {
+            eng.cancelling = true;
+        }
+        rec
+    };
+    if let Some(rec) = rec_opt {
         let _ = rec.stop(false);
         release_free_memory();
-        play_sound(&eng.sounds.cancel, eng.cfg.sounds_active());
-        eng.last_activity = Instant::now();
-        eng.phase = "idle".to_string();
-        eng.broadcast_state();
-        if !eng.broadcaster.has_clients() {
+        let (cancel_wav, sounds_active, has_clients) = {
+            let mut eng = engine_arc.lock().unwrap();
+            eng.cancelling = false;
+            eng.last_activity = Instant::now();
+            if eng.recording.is_none() && !eng.transcribing {
+                eng.phase = "idle".to_string();
+            }
+            eng.broadcast_state();
+            (
+                eng.sounds.cancel.clone(),
+                eng.cfg.sounds_active(),
+                eng.broadcaster.has_clients(),
+            )
+        };
+        play_sound(&cancel_wav, sounds_active);
+        if !has_clients {
             notify("TinyASR", "Cancelled", 1500);
         }
         "OK cancelled\n".to_string()
@@ -4419,7 +4679,7 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 handle_start(&mut engine_arc.lock().unwrap(), None)
             }
         }
-        "cancel" => handle_cancel(&mut engine_arc.lock().unwrap()),
+        "cancel" => handle_cancel(engine_arc),
         "unload" => {
             let mut eng = engine_arc.lock().unwrap();
             if eng.recording.is_some() || eng.transcribing {
@@ -4672,7 +4932,12 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     None => return "ERR boolean expected\n".to_string(),
                 },
                 "auto_learn" => match parse_bool(val) {
-                    Some(b) => eng.cfg.auto_learn = b,
+                    Some(b) => {
+                        eng.cfg.auto_learn = b;
+                        if !b {
+                            LEARN_GEN.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
                     None => return "ERR boolean expected\n".to_string(),
                 },
                 "restore_clipboard" => match parse_bool(val) {
@@ -4683,7 +4948,14 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     Some(b) => {
                         eng.cfg.history_enabled = b;
                         if !b {
+                            HISTORY_GEN.fetch_add(1, Ordering::SeqCst);
+                            LEARN_GEN.fetch_add(1, Ordering::SeqCst);
+                            let _io = HISTORY_IO_LOCK.lock().unwrap();
                             extras::clear_failed_audio_dir(&extras::failed_audio_dir());
+                            eng.last_text.clear();
+                            eng.last_lang.clear();
+                            eng.last_ms = 0;
+                            eng.last_dur = 0.0;
                         }
                     }
                     None => return "ERR boolean expected\n".to_string(),
@@ -4909,12 +5181,23 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     }
                 }
                 "clear" => {
-                    let _ = fs::remove_file(history_path());
-                    extras::clear_failed_audio_dir(&extras::failed_audio_dir());
-                    engine_arc.lock().unwrap().broadcast_state();
+                    let mut eng = engine_arc.lock().unwrap();
+                    HISTORY_GEN.fetch_add(1, Ordering::SeqCst);
+                    LEARN_GEN.fetch_add(1, Ordering::SeqCst);
+                    {
+                        let _io = HISTORY_IO_LOCK.lock().unwrap();
+                        let _ = fs::remove_file(history_path());
+                        extras::clear_failed_audio_dir(&extras::failed_audio_dir());
+                    }
+                    eng.last_text.clear();
+                    eng.last_lang.clear();
+                    eng.last_ms = 0;
+                    eng.last_dur = 0.0;
+                    eng.broadcast_state();
                     "OK cleared\n".to_string()
                 }
                 "retry" => {
+                    let retry_gen = HISTORY_GEN.load(Ordering::SeqCst);
                     let Some(idx) = parts.get(2).and_then(|s| s.parse::<usize>().ok()) else {
                         return "ERR usage: history retry <index>\n".to_string();
                     };
@@ -4982,15 +5265,31 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                                 ms,
                                 json_escape(&text)
                             );
-                            let _ = replace_history_entry(idx, &new_line);
-                            let _ = fs::remove_file(&wav_path);
                             {
                                 let mut eng = engine_arc.lock().unwrap();
-                                eng.last_text = text.clone();
-                                eng.last_lang = lang.clone();
+                                {
+                                    let _io = HISTORY_IO_LOCK.lock().unwrap();
+                                    let valid_retry = eng.cfg.history_enabled
+                                        && HISTORY_GEN.load(Ordering::SeqCst) == retry_gen;
+                                    if valid_retry {
+                                        let _ = replace_history_entry(idx, &new_line);
+                                    }
+                                    let _ = fs::remove_file(&wav_path);
+                                }
+                                if eng.cfg.history_enabled
+                                    && HISTORY_GEN.load(Ordering::SeqCst) == retry_gen
+                                {
+                                    eng.last_text = text.clone();
+                                    eng.last_lang = lang.clone();
+                                    eng.last_ms = ms;
+                                    eng.last_dur = dur_s;
+                                } else {
+                                    eng.last_text.clear();
+                                    eng.last_lang.clear();
+                                    eng.last_ms = 0;
+                                    eng.last_dur = 0.0;
+                                }
                                 eng.last_detected_lang = lang.clone();
-                                eng.last_ms = ms;
-                                eng.last_dur = dur_s;
                                 eng.stats.record(dur_s, &text);
                                 eng.broadcast_state();
                             }
@@ -5172,39 +5471,23 @@ fn decode_audio_ffmpeg(path: &str) -> Result<Vec<f32>, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", canon.display()));
     }
-    let mut child = Command::new("ffmpeg")
-        .args([
-            "-nostdin",
-            "-v",
-            "error",
-            "-protocol_whitelist",
-            "file",
-            "-i",
-        ])
-        .arg(&canon)
-        .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("ffmpeg failed: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "ffmpeg stdout not captured".to_string())?;
-    let mut raw = Vec::new();
-    let res = copy_bounded_stream(&mut stdout, &mut raw, MAX_AUDIO_PCM_BYTES);
-    if let Err(e) = res {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(format!("ffmpeg decode limit exceeded: {e}"));
-    }
-    let status = child
-        .wait()
-        .map_err(|e| format!("ffmpeg wait failed: {e}"))?;
-    if !status.success() {
-        return Err(format!("ffmpeg failed with {status}"));
-    }
+    let mut cmd = Command::new("ffmpeg");
+    cmd.args([
+        "-nostdin",
+        "-v",
+        "error",
+        "-protocol_whitelist",
+        "file",
+        "-i",
+    ])
+    .arg(&canon)
+    .args(["-ac", "1", "-ar", "16000", "-f", "f32le", "pipe:1"]);
+    let raw = run_command_stdout_bounded_timeout(
+        cmd,
+        MAX_AUDIO_PCM_BYTES,
+        Duration::from_secs(30),
+    )
+    .ok_or_else(|| "ffmpeg decode failed or timed out".to_string())?;
     let mut pcm = Vec::with_capacity(raw.len() / 4);
     for chunk in raw.chunks_exact(4) {
         pcm.push(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
@@ -5269,14 +5552,45 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
         }
         let _ = fs::remove_file(&sock);
     }
+    extern "C" fn on_shutdown_signal(_sig: i32) {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    }
+    unsafe extern "C" {
+        fn signal(signum: i32, handler: extern "C" fn(i32)) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIGTERM: i32 = 15;
+    // SAFETY: on_shutdown_signal only sets an AtomicBool (async-signal-safe).
+    unsafe {
+        signal(SIGINT, on_shutdown_signal);
+        signal(SIGTERM, on_shutdown_signal);
+    }
+
     let listener = UnixListener::bind(&sock)
         .map_err(|e| format!("cannot bind {}: {e}", sock.display()))?;
-    let _ = fs::set_permissions(&sock, fs::Permissions::from_mode(0o600));
+    fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("cannot chmod 0600 {}: {e}", sock.display()))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("cannot set nonblocking on {}: {e}", sock.display()))?;
     eprintln!("[tinyasr-dictate] Listening on {}", sock.display());
 
     let active_workers = Arc::new(AtomicU64::new(0));
-    for stream in listener.incoming() {
-        let Ok(stream) = stream else { continue };
+    while !SHUTDOWN_REQUESTED.load(Ordering::SeqCst) {
+        let stream = match listener.accept() {
+            Ok((s, _)) => {
+                let _ = s.set_nonblocking(false);
+                s
+            }
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         if active_workers.load(Ordering::Relaxed) >= 16 {
             continue;
         }
@@ -5293,6 +5607,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
             let _guard = Guard(workers_clone);
 
             let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             let mut line = String::new();
             {
                 let mut reader = BufReader::new((&stream).take(MAX_IPC_LINE_BYTES));
@@ -5314,6 +5629,13 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
             let _ = s.write_all(reply.as_bytes());
         });
     }
+
+    // Graceful shutdown: restore any active media duck/mute/pause before exiting.
+    let rec_opt = { engine.lock().unwrap().recording.take() };
+    if let Some(rec) = rec_opt {
+        let _ = rec.stop(false);
+    }
+    let _ = fs::remove_file(&sock);
     Ok(())
 }
 
@@ -5506,6 +5828,30 @@ mod tests {
     #[test]
     fn single_line_sanitizes_newlines() {
         assert_eq!(sanitize_single_line("foo\nbar\tbaz\r"), "foo bar baz");
+        assert_eq!(sanitize_single_line("ok\x1b[31m\x00end"), "ok[31mend");
+    }
+
+    #[test]
+    fn replacements_enforce_ascii_word_boundaries() {
+        let rules = vec![("key".to_string(), "VAL".to_string())];
+        assert_eq!(
+            apply_replacements_with("the key here, monkey keyboard", &rules),
+            "the VAL here, monkey keyboard"
+        );
+    }
+
+    #[test]
+    fn sensitive_clipboard_types_detects_password_manager_hints() {
+        assert!(is_sensitive_clipboard_types(&[
+            "text/plain;charset=utf-8",
+            "x-kde-passwordManagerHint"
+        ]));
+        assert!(is_sensitive_clipboard_types(&["application/x-qt-password"]));
+        assert!(is_sensitive_clipboard_types(&["application/x-secret"]));
+        assert!(!is_sensitive_clipboard_types(&[
+            "text/plain;charset=utf-8",
+            "UTF8_STRING"
+        ]));
     }
 
     #[test]
