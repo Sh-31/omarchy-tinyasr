@@ -3739,6 +3739,9 @@ impl Engine {
         let pack_count = lm.registry.models.len();
 
         let mut cfg = ConfigState::load();
+        if !cfg.history_enabled {
+            extras::clear_failed_audio_dir(&extras::failed_audio_dir());
+        }
         if cfg.lang != "auto" && lm.registry.normalize_lang(&cfg.lang).is_none() {
             cfg.lang = "auto".to_string();
         }
@@ -4061,14 +4064,24 @@ fn save_failed_dictation(eng_bg: &Arc<Mutex<Engine>>, pcm: &[f32], dur_s: f32, e
     if pcm.len() < 2400 {
         return;
     }
+    let history_enabled = eng_bg.lock().unwrap().cfg.history_enabled;
+    if !history_enabled {
+        return;
+    }
     let ts = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let fname = extras::save_failed_wav(&extras::failed_audio_dir(), ts, pcm).unwrap_or_default();
+    let dir = extras::failed_audio_dir();
+    let Some(fname) = extras::save_failed_wav(&dir, history_enabled, ts, pcm) else {
+        return;
+    };
     let eng = eng_bg.lock().unwrap();
     if eng.cfg.history_enabled {
         append_failed_history(ts, dur_s, err, &fname);
+    } else {
+        // History was turned off while encoding; remove the file immediately.
+        let _ = fs::remove_file(dir.join(&fname));
     }
 }
 
@@ -4186,8 +4199,9 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
         }
         match result {
             Ok((mut text, lang, ms)) => {
+                // Transcription succeeded: drop raw mic PCM immediately so clipboard/paste errors never write audio to disk.
+                drop(pcm);
                 if text.is_empty() {
-                    drop(pcm);
                     let mut eng = eng_bg.lock().unwrap();
                     eng.transcribing = false;
                     eng.last_activity = Instant::now();
@@ -4226,19 +4240,38 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
                 let paste_check = match paste_res {
                     Ok(pc) => pc,
                     Err(e) => {
-                        save_failed_dictation(&eng_bg, &pcm, dur_s, &e);
-                        let mut eng = eng_bg.lock().unwrap();
-                        eng.transcribing = false;
-                        eng.last_activity = Instant::now();
-                        eng.phase = "idle".to_string();
-                        eng.broadcast_state();
-                        notify("TinyASR Paste Error", &e, 4000);
+                        let save_text = {
+                            let mut eng = eng_bg.lock().unwrap();
+                            let save_text = cfg.history_enabled && eng.cfg.history_enabled;
+                            eng.transcribing = false;
+                            eng.last_activity = Instant::now();
+                            eng.phase = "idle".to_string();
+                            if save_text {
+                                eng.last_text = text.clone();
+                                eng.last_lang = lang.clone();
+                                eng.last_detected_lang = lang.clone();
+                                eng.last_ms = ms;
+                                eng.last_dur = dur_s;
+                            }
+                            eng.broadcast_state();
+                            save_text
+                        };
+                        if save_text {
+                            append_history(&lang, dur_s, ms, &text);
+                            notify(
+                                "TinyASR Paste Error",
+                                &format!("{e} (text saved to history)"),
+                                4000,
+                            );
+                        } else {
+                            notify("TinyASR Paste Error", &e, 4000);
+                        }
                         return;
                     }
                 };
-                drop(pcm);
 
-                if cfg.history_enabled {
+                let save_hist = cfg.history_enabled && eng_bg.lock().unwrap().cfg.history_enabled;
+                if save_hist {
                     append_history(&lang, dur_s, ms, &text);
                 }
 
@@ -4647,7 +4680,12 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     None => return "ERR boolean expected\n".to_string(),
                 },
                 "history_enabled" => match parse_bool(val) {
-                    Some(b) => eng.cfg.history_enabled = b,
+                    Some(b) => {
+                        eng.cfg.history_enabled = b;
+                        if !b {
+                            extras::clear_failed_audio_dir(&extras::failed_audio_dir());
+                        }
+                    }
                     None => return "ERR boolean expected\n".to_string(),
                 },
                 "auto_unload_min" => match val.parse::<u32>() {
@@ -4872,7 +4910,7 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 }
                 "clear" => {
                     let _ = fs::remove_file(history_path());
-                    let _ = fs::remove_dir_all(extras::failed_audio_dir());
+                    extras::clear_failed_audio_dir(&extras::failed_audio_dir());
                     engine_arc.lock().unwrap().broadcast_state();
                     "OK cleared\n".to_string()
                 }

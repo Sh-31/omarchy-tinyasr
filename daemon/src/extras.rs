@@ -826,7 +826,15 @@ pub fn decode_wav_16k_mono_bytes(bytes: &[u8]) -> Result<Vec<f32>, String> {
     Ok(pcm)
 }
 
-pub fn save_failed_wav(dir: &Path, ts: u64, pcm: &[f32]) -> Option<String> {
+pub fn save_failed_wav(
+    dir: &Path,
+    history_enabled: bool,
+    ts: u64,
+    pcm: &[f32],
+) -> Option<String> {
+    if !history_enabled {
+        return None;
+    }
     ensure_private_dir(dir).ok()?;
     let fname = format!("{ts}.wav");
     if !is_valid_failed_audio_name(&fname) {
@@ -851,6 +859,10 @@ pub fn save_failed_wav(dir: &Path, ts: u64, pcm: &[f32]) -> Option<String> {
         let _ = fs::remove_file(dir.join(oldest));
     }
     Some(fname)
+}
+
+pub fn clear_failed_audio_dir(dir: &Path) {
+    let _ = fs::remove_dir_all(dir);
 }
 
 pub fn read_wav_16k_mono(path: &Path) -> Result<Vec<f32>, String> {
@@ -1407,5 +1419,36 @@ mod tests {
         assert!(read_wav_16k_mono(&real).is_ok());
         assert!(read_wav_16k_mono(&link).is_err());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_failed_wav_skips_when_history_disabled() {
+        let dir = crate::runtime_dir().join(format!("tinyasr-failed-off-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pcm = vec![0.1f32, -0.1, 0.2, -0.2];
+        assert_eq!(save_failed_wav(&dir, false, 1798852028, &pcm), None);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn save_failed_wav_prunes_to_ten_and_clears() {
+        let dir = crate::runtime_dir().join(format!("tinyasr-failed-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let pcm = vec![0.05f32, -0.05, 0.1, -0.1];
+        for i in 0..12u64 {
+            let fname = save_failed_wav(&dir, true, 1798852000 + i, &pcm).unwrap();
+            assert_eq!(fname, format!("{}.wav", 1798852000 + i));
+        }
+        let mut wavs: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        wavs.sort();
+        assert_eq!(wavs.len(), 10);
+        assert_eq!(wavs.first().map(String::as_str), Some("1798852002.wav"));
+        assert_eq!(wavs.last().map(String::as_str), Some("1798852011.wav"));
+        clear_failed_audio_dir(&dir);
+        assert!(!dir.exists());
     }
 }
