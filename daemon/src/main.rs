@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::f32::consts::PI;
 use std::fs::{self, DirBuilder, OpenOptions};
@@ -1690,76 +1690,525 @@ fn read_history_entry_text(index: usize) -> Option<String> {
 
 // ---------- Media Ducking & Mic Discovery via pactl (locale-safe LC_ALL=C) ----------
 
-fn duck_media() -> Vec<(String, String)> {
-    let mut saved = Vec::new();
-    let Ok(out) = Command::new("pactl")
-        .env("LC_ALL", "C")
-        .args(["list", "sink-inputs"])
-        .output()
-    else {
-        return saved;
-    };
-    if !out.status.success() {
-        return saved;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut cur_id: Option<String> = None;
-    let mut cur_vol: Option<String> = None;
-    let mut is_self = false;
+const PA_NORM_VOLUME: u32 = 65_536;
+const DUCK_FLOOR_VOLUME: u32 = 5_243; // ~8% of PA_NORM_VOLUME
+const DUCK_VOL_TOLERANCE: u32 = 1_024; // ~1.5% tolerance for PipeWire cubic float <-> PA u32 round-trip
 
-    let flush = |id: &mut Option<String>,
-                 vol: &mut Option<String>,
-                 is_self: &mut bool,
-                 saved: &mut Vec<(String, String)>| {
-        if let (Some(i), Some(v)) = (id.take(), vol.take()) {
-            if !*is_self {
-                saved.push((i, v));
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SinkInputInfo {
+    id: String,
+    corked: bool,
+    muted: bool,
+    raw_volumes: Vec<u32>,
+    restore_key: Option<String>,
+    is_self: bool,
+    is_notification: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DuckedStream {
+    id: String,
+    restore_key: Option<String>,
+    orig_vols: Vec<u32>,
+    duck_vols: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct PendingRestore {
+    orig_vols: Vec<u32>,
+    duck_vols: Vec<u32>,
+}
+
+fn parse_volume_line(rest: &str) -> Vec<u32> {
+    let mut vols = Vec::new();
+    for seg in rest.split(',') {
+        let after_colon = seg.split_once(':').map(|(_, r)| r).unwrap_or(seg);
+        if let Some(tok) = after_colon.split_whitespace().next() {
+            if let Ok(raw) = tok.parse::<u32>() {
+                if raw <= PA_NORM_VOLUME * 10 {
+                    vols.push(raw);
+                }
             }
         }
-        *is_self = false;
+    }
+    vols
+}
+
+fn parse_quoted_prop<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let rest = line.strip_prefix(key)?.trim_start();
+    let rest = rest.strip_prefix('=')?.trim();
+    rest.strip_prefix('"').and_then(|s| s.strip_suffix('"'))
+}
+
+fn is_self_stream_token(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("paplay") || lower.contains("pw-play") || lower.contains("tinyasr")
+}
+
+fn parse_sink_inputs(text: &str) -> Vec<SinkInputInfo> {
+    let mut out = Vec::new();
+    let mut cur_id: Option<String> = None;
+    let mut corked = false;
+    let mut muted = false;
+    let mut raw_volumes: Vec<u32> = Vec::new();
+    let mut app_id: Option<String> = None;
+    let mut app_name: Option<String> = None;
+    let mut media_name: Option<String> = None;
+    let mut node_name: Option<String> = None;
+    let mut proc_binary: Option<String> = None;
+    let mut media_role: Option<String> = None;
+
+    let flush = |cur_id: &mut Option<String>,
+                 corked: &mut bool,
+                 muted: &mut bool,
+                 raw_volumes: &mut Vec<u32>,
+                 app_id: &mut Option<String>,
+                 app_name: &mut Option<String>,
+                 media_name: &mut Option<String>,
+                 node_name: &mut Option<String>,
+                 proc_binary: &mut Option<String>,
+                 media_role: &mut Option<String>,
+                 out: &mut Vec<SinkInputInfo>| {
+        if let Some(id) = cur_id.take() {
+            let is_self = [
+                app_id.as_deref(),
+                app_name.as_deref(),
+                media_name.as_deref(),
+                node_name.as_deref(),
+                proc_binary.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            .any(is_self_stream_token);
+
+            let is_notification = media_role
+                .as_deref()
+                .is_some_and(|r| r.eq_ignore_ascii_case("Notification"));
+
+            // Match WirePlumber state-stream.lua formKey() priority so restores map to the same persisted stream entry.
+            let restore_key = if let Some(v) = app_id.take().filter(|s| !s.is_empty()) {
+                Some(format!("application.id:{v}"))
+            } else if let Some(v) = app_name.take().filter(|s| !s.is_empty()) {
+                Some(format!("application.name:{v}"))
+            } else if let Some(v) = media_name.take().filter(|s| !s.is_empty()) {
+                Some(format!("media.name:{v}"))
+            } else if let Some(v) = node_name.take().filter(|s| !s.is_empty()) {
+                Some(format!("node.name:{v}"))
+            } else {
+                proc_binary
+                    .take()
+                    .filter(|s| !s.is_empty())
+                    .map(|v| format!("application.process.binary:{v}"))
+            };
+
+            if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                out.push(SinkInputInfo {
+                    id,
+                    corked: *corked,
+                    muted: *muted,
+                    raw_volumes: std::mem::take(raw_volumes),
+                    restore_key,
+                    is_self,
+                    is_notification,
+                });
+            }
+        }
+        *corked = false;
+        *muted = false;
+        raw_volumes.clear();
+        *app_id = None;
+        *app_name = None;
+        *media_name = None;
+        *node_name = None;
+        *proc_binary = None;
+        *media_role = None;
     };
 
     for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("Sink Input #") {
-            flush(&mut cur_id, &mut cur_vol, &mut is_self, &mut saved);
+            flush(
+                &mut cur_id,
+                &mut corked,
+                &mut muted,
+                &mut raw_volumes,
+                &mut app_id,
+                &mut app_name,
+                &mut media_name,
+                &mut node_name,
+                &mut proc_binary,
+                &mut media_role,
+                &mut out,
+            );
             cur_id = Some(rest.trim().to_string());
-        } else if trimmed.starts_with("Volume:") && cur_vol.is_none() {
-            for tok in trimmed.split_whitespace() {
-                if tok.ends_with('%') && tok[..tok.len() - 1].chars().all(|c| c.is_ascii_digit()) {
-                    cur_vol = Some(tok.to_string());
-                    break;
-                }
+        } else if let Some(rest) = trimmed.strip_prefix("Corked:") {
+            corked = rest.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(rest) = trimmed.strip_prefix("Mute:") {
+            muted = rest.trim().eq_ignore_ascii_case("yes");
+        } else if let Some(rest) = trimmed.strip_prefix("Volume:") {
+            if raw_volumes.is_empty() {
+                raw_volumes = parse_volume_line(rest);
             }
-        } else if trimmed.contains("paplay") || trimmed.contains("tinyasr") {
-            is_self = true;
+        } else if let Some(v) = parse_quoted_prop(trimmed, "application.id") {
+            app_id = Some(v.to_string());
+        } else if let Some(v) = parse_quoted_prop(trimmed, "application.name") {
+            app_name = Some(v.to_string());
+        } else if let Some(v) = parse_quoted_prop(trimmed, "media.name") {
+            media_name = Some(v.to_string());
+        } else if let Some(v) = parse_quoted_prop(trimmed, "node.name") {
+            node_name = Some(v.to_string());
+        } else if let Some(v) = parse_quoted_prop(trimmed, "application.process.binary") {
+            proc_binary = Some(v.to_string());
+        } else if let Some(v) = parse_quoted_prop(trimmed, "media.role") {
+            media_role = Some(v.to_string());
         }
     }
-    flush(&mut cur_id, &mut cur_vol, &mut is_self, &mut saved);
 
-    for (id, orig_vol) in &saved {
-        let orig_num: u32 = orig_vol.trim_end_matches('%').parse().unwrap_or(100);
-        let duck_num = (orig_num / 4).max(8).min(orig_num);
-        let _ = Command::new("pactl")
-            .env("LC_ALL", "C")
-            .args(["set-sink-input-volume", id, &format!("{duck_num}%")])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    saved
+    flush(
+        &mut cur_id,
+        &mut corked,
+        &mut muted,
+        &mut raw_volumes,
+        &mut app_id,
+        &mut app_name,
+        &mut media_name,
+        &mut node_name,
+        &mut proc_binary,
+        &mut media_role,
+        &mut out,
+    );
+    out
 }
 
-fn restore_media(saved: Vec<(String, String)>) {
-    for (id, vol) in saved {
-        let _ = Command::new("pactl")
-            .env("LC_ALL", "C")
-            .args(["set-sink-input-volume", &id, &vol])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+fn list_sink_inputs() -> Vec<SinkInputInfo> {
+    let Ok(out) = Command::new("pactl")
+        .env("LC_ALL", "C")
+        .args(["list", "sink-inputs"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_sink_inputs(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn compute_duck_volumes(orig_vols: &[u32]) -> Vec<u32> {
+    orig_vols
+        .iter()
+        .map(|&v| (v / 4).max(DUCK_FLOOR_VOLUME).min(v))
+        .collect()
+}
+
+fn volumes_near(actual: &[u32], expected: &[u32], tolerance: u32) -> bool {
+    if actual.is_empty() || expected.is_empty() {
+        return false;
+    }
+    if actual.len() == expected.len() {
+        actual
+            .iter()
+            .zip(expected.iter())
+            .all(|(&a, &e)| a.abs_diff(e) <= tolerance)
+    } else {
+        let avg_a = (actual.iter().map(|&v| v as u64).sum::<u64>() / actual.len() as u64) as u32;
+        let avg_e = (expected.iter().map(|&v| v as u64).sum::<u64>() / expected.len() as u64) as u32;
+        avg_a.abs_diff(avg_e) <= tolerance
+    }
+}
+
+fn set_sink_input_volume(id: &str, target_vols: &[u32], current_channels: usize) -> bool {
+    if id.is_empty() || !id.chars().all(|c| c.is_ascii_digit()) || target_vols.is_empty() {
+        return false;
+    }
+    let mut cmd = Command::new("pactl");
+    cmd.env("LC_ALL", "C")
+        .arg("set-sink-input-volume")
+        .arg(id);
+    if current_channels == 0 || target_vols.len() == current_channels {
+        for v in target_vols {
+            cmd.arg(v.to_string());
+        }
+    } else {
+        let avg =
+            (target_vols.iter().map(|&v| v as u64).sum::<u64>() / target_vols.len() as u64) as u32;
+        cmd.arg(avg.to_string());
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+struct MediaDuckState {
+    recording_active: bool,
+    pending: HashMap<String, PendingRestore>,
+    watcher_running: bool,
+}
+
+struct MediaDuckManager {
+    state: Mutex<MediaDuckState>,
+}
+
+impl MediaDuckManager {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(MediaDuckState {
+                recording_active: false,
+                pending: HashMap::new(),
+                watcher_running: false,
+            }),
+        }
+    }
+
+    fn duck(self: &Arc<Self>) -> Vec<DuckedStream> {
+        let pending_snap = {
+            let mut st = self.state.lock().unwrap();
+            st.recording_active = true;
+            st.pending.clone()
+        };
+
+        let live = list_sink_inputs();
+        let mut ducked = Vec::new();
+
+        for si in live {
+            if si.is_self
+                || si.is_notification
+                || si.corked
+                || si.muted
+                || si.raw_volumes.is_empty()
+                || si.raw_volumes.iter().all(|&v| v == 0)
+            {
+                continue;
+            }
+
+            // If this app's previous stream disappeared while ducked and WirePlumber reopened it at
+            // the ducked volume, keep its true original pre-duck volume instead of double-ducking.
+            if let Some(key) = si.restore_key.as_deref() {
+                if let Some(prev) = pending_snap.get(key) {
+                    if volumes_near(&si.raw_volumes, &prev.duck_vols, DUCK_VOL_TOLERANCE) {
+                        ducked.push(DuckedStream {
+                            id: si.id,
+                            restore_key: si.restore_key,
+                            orig_vols: prev.orig_vols.clone(),
+                            duck_vols: prev.duck_vols.clone(),
+                        });
+                        continue;
+                    }
+                }
+            }
+
+            let duck_vols = compute_duck_volumes(&si.raw_volumes);
+            if duck_vols == si.raw_volumes {
+                continue;
+            }
+            if set_sink_input_volume(&si.id, &duck_vols, si.raw_volumes.len()) {
+                ducked.push(DuckedStream {
+                    id: si.id,
+                    restore_key: si.restore_key,
+                    orig_vols: si.raw_volumes,
+                    duck_vols,
+                });
+            }
+        }
+        ducked
+    }
+
+    fn restore(self: &Arc<Self>, ducked: Vec<DuckedStream>) {
+        let existing_pending = {
+            let mut st = self.state.lock().unwrap();
+            st.recording_active = false;
+            if ducked.is_empty() && st.pending.is_empty() {
+                return;
+            }
+            st.pending.clone()
+        };
+
+        let live = list_sink_inputs();
+        let live_by_id: HashMap<&str, &SinkInputInfo> =
+            live.iter().map(|s| (s.id.as_str(), s)).collect();
+
+        let mut restored_ids = HashSet::<String>::new();
+        let mut restored_keys = HashSet::<String>::new();
+
+        // Layer 1: Restore any stream whose original Sink Input ID is still live.
+        for d in &ducked {
+            if let Some(si) = live_by_id.get(d.id.as_str()) {
+                if volumes_near(&si.raw_volumes, &d.duck_vols, DUCK_VOL_TOLERANCE) {
+                    let _ = set_sink_input_volume(&d.id, &d.orig_vols, si.raw_volumes.len());
+                }
+                restored_ids.insert(d.id.clone());
+                if let Some(k) = &d.restore_key {
+                    restored_keys.insert(k.clone());
+                }
+            }
+        }
+
+        // Layer 2: If a ducked stream was recreated under a new Sink Input ID during a long hold
+        // (e.g. browser idle stream teardown or Bluetooth A2DP<->HFP profile switch), restore any
+        // matching live stream by WirePlumber restore_key so both live audio and WirePlumber's
+        // persisted stream-properties return to the exact original volume.
+        let mut key_candidates: Vec<(String, Vec<u32>, Vec<u32>)> = Vec::new();
+        for d in &ducked {
+            if !restored_ids.contains(&d.id) {
+                if let Some(k) = &d.restore_key {
+                    if !restored_keys.contains(k) {
+                        key_candidates.push((k.clone(), d.orig_vols.clone(), d.duck_vols.clone()));
+                    }
+                }
+            }
+        }
+        for (k, p) in &existing_pending {
+            if !restored_keys.contains(k) {
+                key_candidates.push((k.clone(), p.orig_vols.clone(), p.duck_vols.clone()));
+            }
+        }
+
+        for (key, orig_vols, duck_vols) in key_candidates {
+            if restored_keys.contains(&key) {
+                continue;
+            }
+            let matching: Vec<&SinkInputInfo> = live
+                .iter()
+                .filter(|si| {
+                    !restored_ids.contains(&si.id)
+                        && si.restore_key.as_deref() == Some(key.as_str())
+                })
+                .collect();
+            if !matching.is_empty() {
+                for si in matching {
+                    if volumes_near(&si.raw_volumes, &duck_vols, DUCK_VOL_TOLERANCE) {
+                        let _ = set_sink_input_volume(&si.id, &orig_vols, si.raw_volumes.len());
+                    }
+                    restored_ids.insert(si.id.clone());
+                }
+                restored_keys.insert(key);
+            }
+        }
+
+        // Layer 3: If an app closed all its audio streams while ducked, WirePlumber still holds
+        // the ducked volume in stream-properties. Watch `pactl subscribe` until that app opens its
+        // next stream, then immediately restore its exact original volume.
+        let should_spawn = {
+            let mut st = self.state.lock().unwrap();
+            for k in &restored_keys {
+                st.pending.remove(k);
+            }
+            for d in ducked {
+                if !restored_ids.contains(&d.id) {
+                    if let Some(k) = d.restore_key {
+                        if !restored_keys.contains(&k) {
+                            st.pending.entry(k).or_insert(PendingRestore {
+                                orig_vols: d.orig_vols,
+                                duck_vols: d.duck_vols,
+                            });
+                        }
+                    }
+                }
+            }
+            if !st.pending.is_empty() && !st.watcher_running {
+                st.watcher_running = true;
+                true
+            } else {
+                false
+            }
+        };
+
+        if should_spawn {
+            Arc::clone(self).spawn_pending_watcher();
+        }
+    }
+
+    fn try_restore_pending_live(&self) -> bool {
+        let snap = {
+            let st = self.state.lock().unwrap();
+            if st.recording_active {
+                return !st.pending.is_empty();
+            }
+            if st.pending.is_empty() {
+                return false;
+            }
+            st.pending.clone()
+        };
+
+        let live = list_sink_inputs();
+        if live.is_empty() {
+            return true;
+        }
+
+        let mut resolved = Vec::new();
+        for (key, pend) in &snap {
+            let matching: Vec<&SinkInputInfo> = live
+                .iter()
+                .filter(|si| si.restore_key.as_deref() == Some(key.as_str()))
+                .collect();
+            if !matching.is_empty() {
+                for si in matching {
+                    if volumes_near(&si.raw_volumes, &pend.duck_vols, DUCK_VOL_TOLERANCE) {
+                        let _ =
+                            set_sink_input_volume(&si.id, &pend.orig_vols, si.raw_volumes.len());
+                    }
+                }
+                resolved.push(key.clone());
+            }
+        }
+
+        let mut st = self.state.lock().unwrap();
+        for k in resolved {
+            st.pending.remove(&k);
+        }
+        !st.pending.is_empty()
+    }
+
+    fn spawn_pending_watcher(self: Arc<Self>) {
+        thread::spawn(move || {
+            let mut child = match Command::new("pactl")
+                .env("LC_ALL", "C")
+                .arg("subscribe")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    self.state.lock().unwrap().watcher_running = false;
+                    return;
+                }
+            };
+
+            let Some(stdout) = child.stdout.take() else {
+                let _ = child.kill();
+                let _ = child.wait();
+                self.state.lock().unwrap().watcher_running = false;
+                return;
+            };
+
+            // Close any tiny race window between restore() releasing the lock and subscribe starting.
+            if self.try_restore_pending_live() {
+                let reader = BufReader::new(stdout);
+                for line in reader.lines() {
+                    let Ok(l) = line else { break };
+                    if l.contains("sink-input") && (l.contains("'new'") || l.contains("'change'")) {
+                        // Let WirePlumber's restore-stream hook finish applying stored Props first.
+                        thread::sleep(Duration::from_millis(40));
+                        if !self.try_restore_pending_live() {
+                            break;
+                        }
+                    } else if self.state.lock().unwrap().pending.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut st = self.state.lock().unwrap();
+            st.watcher_running = false;
+        });
     }
 }
 
@@ -2061,7 +2510,9 @@ struct Recording {
     streamer: Option<JoinHandle<()>>,
     stop_flag: Arc<AtomicBool>,
     started: Instant,
-    ducked: Vec<(String, String)>,
+    ducker: Arc<MediaDuckManager>,
+    ducked: Vec<DuckedStream>,
+    duck_session: bool,
 }
 
 impl Drop for Recording {
@@ -2071,14 +2522,15 @@ impl Drop for Recording {
             let _ = c.kill();
             let _ = c.wait();
         }
+        if self.duck_session {
+            self.duck_session = false;
+            self.ducker.restore(std::mem::take(&mut self.ducked));
+        }
         if let Some(h) = self.reader.take() {
             let _ = h.join();
         }
         if let Some(h) = self.streamer.take() {
             let _ = h.join();
-        }
-        if !self.ducked.is_empty() {
-            restore_media(std::mem::take(&mut self.ducked));
         }
     }
 }
@@ -2093,6 +2545,7 @@ impl Recording {
         registry: Arc<ModelRegistry>,
         lid: Option<Arc<tinyasr::lid::Model>>,
         broadcaster: Broadcaster,
+        ducker: Arc<MediaDuckManager>,
     ) -> Result<Self, String> {
         let effective_mic = if is_valid_mic_name(&cfg.mic) && source_exists(&cfg.mic) {
             cfg.mic.clone()
@@ -2101,7 +2554,12 @@ impl Recording {
             "@DEFAULT_SOURCE@".to_string()
         };
 
-        let ducked = if cfg.duck { duck_media() } else { Vec::new() };
+        let duck_session = cfg.duck;
+        let ducked = if duck_session {
+            ducker.duck()
+        } else {
+            Vec::new()
+        };
 
         let mut cmd = Command::new("parec");
         cmd.args([
@@ -2121,14 +2579,23 @@ impl Recording {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|e| {
-                restore_media(ducked.clone());
+                if duck_session {
+                    ducker.restore(ducked.clone());
+                }
                 format!("failed to start parec: {e}")
             })?;
 
-        let mut stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| "parec stdout not captured".to_string())?;
+        let mut stdout = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if duck_session {
+                    ducker.restore(ducked);
+                }
+                return Err("parec stdout not captured".to_string());
+            }
+        };
         let buf = Arc::new(Mutex::new(Vec::<f32>::with_capacity(16000 * 15)));
         let buf_clone = Arc::clone(&buf);
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -2383,7 +2850,9 @@ impl Recording {
             streamer,
             stop_flag,
             started,
+            ducker,
             ducked,
+            duck_session,
         })
     }
 
@@ -2397,14 +2866,17 @@ impl Recording {
             let _ = child.kill();
             let _ = child.wait();
         }
+        // Restore ducked media immediately once capture ends, without waiting on the live preview
+        // streamer thread to finish draining.
+        if self.duck_session {
+            self.duck_session = false;
+            self.ducker.restore(std::mem::take(&mut self.ducked));
+        }
         if let Some(h) = self.reader.take() {
             let _ = h.join();
         }
         if let Some(h) = self.streamer.take() {
             let _ = h.join();
-        }
-        if !self.ducked.is_empty() {
-            restore_media(std::mem::take(&mut self.ducked));
         }
         let samples = std::mem::take(&mut *self.buf.lock().unwrap());
         (samples, dur)
@@ -2423,6 +2895,7 @@ struct Engine {
     hotwords: Vec<String>,
     replacements: Vec<(String, String)>,
     recording: Option<Recording>,
+    ducker: Arc<MediaDuckManager>,
     broadcaster: Broadcaster,
     phase: String,
     transcribing: bool,
@@ -2491,6 +2964,7 @@ impl Engine {
             hotwords,
             replacements,
             recording: None,
+            ducker: Arc::new(MediaDuckManager::new()),
             broadcaster: Broadcaster::new(),
             phase: "idle".to_string(),
             transcribing: false,
@@ -2621,6 +3095,7 @@ fn handle_start(eng: &mut Engine) -> String {
         Arc::clone(&eng.registry),
         eng.lid.clone(),
         eng.broadcaster.clone(),
+        Arc::clone(&eng.ducker),
     ) {
         Ok(rec) => {
             eng.recording = Some(rec);
@@ -3603,5 +4078,81 @@ mod tests {
         .expect("must refuse symlink");
         assert!(err.contains("symlink"), "unexpected error: {err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_sink_inputs_extracts_exact_channels_flags_and_wireplumber_keys() {
+        let sample = r#"Sink Input #142
+	Driver: PipeWire
+	Corked: no
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 52429 /  80% / -5.81 dB
+	        balance -0.20
+	Properties:
+		media.name = "Playback"
+		application.name = "Brave"
+		application.process.binary = "brave"
+		node.name = "Brave"
+
+Sink Input #143
+	Driver: PipeWire
+	Corked: yes
+	Mute: no
+	Volume: front-left: 65536 / 100% / 0.00 dB,   front-right: 65536 / 100% / 0.00 dB
+	Properties:
+		application.id = "org.VideoLAN.VLC"
+		application.name = "VLC media player"
+
+Sink Input #144
+	Driver: PipeWire
+	Corked: no
+	Mute: no
+	Volume: mono: 65536 / 100% / 0.00 dB
+	Properties:
+		application.name = "paplay"
+		media.role = "Notification"
+"#;
+        let parsed = parse_sink_inputs(sample);
+        assert_eq!(parsed.len(), 3);
+
+        assert_eq!(parsed[0].id, "142");
+        assert!(!parsed[0].corked);
+        assert!(!parsed[0].muted);
+        assert_eq!(parsed[0].raw_volumes, vec![65536, 52429]);
+        assert_eq!(
+            parsed[0].restore_key.as_deref(),
+            Some("application.name:Brave")
+        );
+        assert!(!parsed[0].is_self);
+        assert!(!parsed[0].is_notification);
+
+        assert_eq!(parsed[1].id, "143");
+        assert!(parsed[1].corked);
+        assert_eq!(
+            parsed[1].restore_key.as_deref(),
+            Some("application.id:org.VideoLAN.VLC")
+        );
+
+        assert_eq!(parsed[2].id, "144");
+        assert_eq!(parsed[2].raw_volumes, vec![65536]);
+        assert!(parsed[2].is_self);
+        assert!(parsed[2].is_notification);
+    }
+
+    #[test]
+    fn duck_volume_math_and_tolerance_preserve_balance_and_detect_user_changes() {
+        let orig = vec![65536, 40000];
+        let ducked = compute_duck_volumes(&orig);
+        assert_eq!(ducked, vec![16384, 10000]);
+
+        // Small PipeWire cubic float round-trip jitter stays within tolerance
+        assert!(volumes_near(&[16390, 9992], &ducked, DUCK_VOL_TOLERANCE));
+        // Deliberate user adjustment outside tolerance is respected
+        assert!(!volumes_near(&[52429, 52429], &ducked, DUCK_VOL_TOLERANCE));
+        // Channel count change (stereo -> mono) compares average
+        assert!(volumes_near(&[13192], &ducked, DUCK_VOL_TOLERANCE));
+
+        // Quiet stream below floor is not raised above its original volume
+        assert_eq!(compute_duck_volumes(&[3000, 3000]), vec![3000, 3000]);
     }
 }
