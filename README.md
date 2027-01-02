@@ -69,14 +69,15 @@ Ensure `~/.local/bin` is in your `PATH`.
 
 ```lua
 -- Push-to-talk: hold F8 to speak, release to transcribe & paste
-o.bind_hold("F8", "TinyASR push-to-talk (start)", "tinyasr-dictate start", "TinyASR push-to-talk (stop)", "tinyasr-dictate stop")
+o.bind_hold("F8", "TinyASR push-to-talk (start)", "~/.local/bin/tinyasr-dictate start", "TinyASR push-to-talk (stop)", "~/.local/bin/tinyasr-dictate stop")
 
--- Toggle dictation or cycle through installed languages
-o.bind("SUPER + SHIFT + H", "TinyASR toggle dictation", "tinyasr-dictate toggle")
-o.bind("SUPER + ALT + H", "TinyASR cycle language", "tinyasr-dictate lang cycle")
+-- Toggle dictation, cycle languages, or open the floating control panel
+o.bind("SUPER + SHIFT + H", "TinyASR toggle dictation", "~/.local/bin/tinyasr-dictate toggle")
+o.bind("SUPER + ALT + H", "TinyASR cycle language", "~/.local/bin/tinyasr-dictate lang cycle")
+o.bind("SUPER + CTRL + SHIFT + H", "TinyASR control panel", { panel = "io.github.sh-31.tinyasr" })
 
 -- Optional: bind a mouse side button (e.g. Mouse5 = mouse:276) for push-to-talk
-o.bind_hold("mouse:276", "TinyASR mouse push-to-talk (start)", "tinyasr-dictate start", "TinyASR mouse push-to-talk (stop)", "tinyasr-dictate stop")
+o.bind_hold("mouse:276", "TinyASR mouse push-to-talk (start)", "~/.local/bin/tinyasr-dictate start", "TinyASR mouse push-to-talk (stop)", "~/.local/bin/tinyasr-dictate stop")
 ```
 
 ### Bar Widget vs. Tray Drawer

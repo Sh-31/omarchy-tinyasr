@@ -83,16 +83,17 @@ Next steps:
 
   3. Optional: Add the bar widget or summon the floating panel:
        omarchy bar put io.github.sh-31.tinyasr --section right
-       quickshell ipc -p /usr/share/omarchy/shell call shell toggle io.github.sh-31.tinyasr ""
+       omarchy-shell shell toggle io.github.sh-31.tinyasr
 
   4. Optional: Add push-to-talk keybindings to ~/.config/hypr/bindings.lua (Omarchy Lua syntax):
        -- Hold F8 to dictate (release to transcribe & paste)
-       o.bind_hold("F8", "TinyASR push-to-talk (start)", "tinyasr-dictate start", "TinyASR push-to-talk (stop)", "tinyasr-dictate stop")
+       o.bind_hold("F8", "TinyASR push-to-talk (start)", "~/.local/bin/tinyasr-dictate start", "TinyASR push-to-talk (stop)", "~/.local/bin/tinyasr-dictate stop")
        -- Toggle dictation / cycle language / open panel
-       o.bind("SUPER + SHIFT + H", "TinyASR toggle dictation", "tinyasr-dictate toggle")
-       o.bind("SUPER + ALT + H", "TinyASR cycle language", "tinyasr-dictate lang cycle")
+       o.bind("SUPER + SHIFT + H", "TinyASR toggle dictation", "~/.local/bin/tinyasr-dictate toggle")
+       o.bind("SUPER + ALT + H", "TinyASR cycle language", "~/.local/bin/tinyasr-dictate lang cycle")
+       o.bind("SUPER + CTRL + SHIFT + H", "TinyASR control panel", { panel = "io.github.sh-31.tinyasr" })
        -- Optional: bind a mouse side button (Mouse5 = mouse:276)
-       o.bind_hold("mouse:276", "TinyASR mouse push-to-talk (start)", "tinyasr-dictate start", "TinyASR mouse push-to-talk (stop)", "tinyasr-dictate stop")
+       o.bind_hold("mouse:276", "TinyASR mouse push-to-talk (start)", "~/.local/bin/tinyasr-dictate start", "TinyASR mouse push-to-talk (stop)", "~/.local/bin/tinyasr-dictate stop")
 
   5. Optional: Check installation health or keep ALSA mics awake:
        tinyasr-dictate doctor --self-check
