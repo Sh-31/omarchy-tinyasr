@@ -771,6 +771,23 @@ const LINUX_O_NOFOLLOW: i32 = 0o100000;
 )))]
 const LINUX_O_NOFOLLOW: i32 = 0;
 
+#[cfg(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "arm"
+))]
+const LINUX_O_NONBLOCK: i32 = 0o4000;
+#[cfg(not(any(
+    target_arch = "x86_64",
+    target_arch = "x86",
+    target_arch = "riscv64",
+    target_arch = "aarch64",
+    target_arch = "arm"
+)))]
+const LINUX_O_NONBLOCK: i32 = 0;
+
 /// Open a `.gz` file ONCE (atomically refusing symlinks via O_NOFOLLOW), read bounded up to
 /// `max_bytes`, and return its exact bytes alongside its SHA-256 digest so verification and
 /// decompression operate on the exact same bytes with zero TOCTOU race window.
@@ -1728,9 +1745,16 @@ fn read_history_raw_line(index: usize) -> Option<String> {
         .map(String::from)
 }
 
-fn replace_history_entry(index: usize, new_line: &str) -> bool {
-    let hpath = history_path();
-    let Ok(all) = fs::read_to_string(&hpath) else {
+fn is_history_retry_valid(history_enabled: bool, gen_counter: &AtomicU64, retry_gen: u64) -> bool {
+    history_enabled && gen_counter.load(Ordering::SeqCst) == retry_gen
+}
+
+fn replace_history_entry_matching_at(path: &Path, orig_line: &str, new_line: &str) -> bool {
+    let target_orig = orig_line.trim();
+    if target_orig.is_empty() {
+        return false;
+    }
+    let Ok(all) = fs::read_to_string(path) else {
         return false;
     };
     let mut lines: Vec<String> = all
@@ -1739,13 +1763,16 @@ fn replace_history_entry(index: usize, new_line: &str) -> bool {
         .filter(|l| l.starts_with('{') && l.ends_with('}'))
         .map(String::from)
         .collect();
-    if index >= lines.len() {
+    let Some(pos) = lines.iter().rposition(|l| l == target_orig) else {
         return false;
-    }
-    let target = lines.len() - 1 - index;
-    lines[target] = new_line.to_string();
+    };
+    lines[pos] = new_line.to_string();
     let content = lines.join("\n") + "\n";
-    write_private_file_atomic(&hpath, content.as_bytes()).is_ok()
+    write_private_file_atomic(path, content.as_bytes()).is_ok()
+}
+
+fn replace_history_entry_matching(orig_line: &str, new_line: &str) -> bool {
+    replace_history_entry_matching_at(&history_path(), orig_line, new_line)
 }
 
 fn read_history_json(limit: usize) -> String {
@@ -2840,12 +2867,45 @@ fn wl_copy_bytes(mime: Option<&str>, data: &[u8]) -> Result<(), String> {
         .stderr(Stdio::null());
 
     let mut child = cmd.spawn().map_err(|e| format!("wl-copy spawn failed: {e}"))?;
+    let payload = data.to_vec();
+    let (tx, rx) = mpsc::channel();
     if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(data)
-            .map_err(|e| format!("wl-copy write failed: {e}"))?;
+        thread::spawn(move || {
+            let res = stdin
+                .write_all(&payload)
+                .map_err(|e| format!("wl-copy write failed: {e}"));
+            drop(stdin);
+            let _ = tx.send(res);
+        });
+    } else {
+        let _ = tx.send(Ok(()));
     }
-    let status = child.wait().map_err(|e| format!("wl-copy wait failed: {e}"))?;
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("wl-copy timed out".to_string());
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wl-copy wait failed: {e}"));
+            }
+        }
+    };
+    let rem = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(rem.max(Duration::from_millis(100))) {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("wl-copy stdin writer timed out".to_string()),
+    }
     if !status.success() {
         return Err(format!("wl-copy exited with {status}"));
     }
@@ -5076,9 +5136,28 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     format!("OK pronounce '{word}' ({added} alias(es))\n")
                 }
                 "suggest" => {
-                    let existing = eng.hotwords.clone();
+                    let (existing, include_history) = (eng.hotwords.clone(), eng.cfg.history_enabled);
+                    let hist_gen = HISTORY_GEN.load(Ordering::SeqCst);
                     drop(eng);
-                    let suggestions = extras::suggest_vocab_terms(&existing);
+                    let mut suggestions = extras::suggest_vocab_terms(&existing, None);
+                    if include_history {
+                        let hist_snap = {
+                            let eng = engine_arc.lock().unwrap();
+                            let _io = HISTORY_IO_LOCK.lock().unwrap();
+                            if is_history_retry_valid(eng.cfg.history_enabled, &HISTORY_GEN, hist_gen) {
+                                fs::read_to_string(history_path()).ok()
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(ref hist) = hist_snap {
+                            suggestions = extras::merge_history_vocab_suggestions(
+                                suggestions,
+                                &existing,
+                                hist.as_str(),
+                            );
+                        }
+                    }
                     let items: Vec<String> = suggestions
                         .iter()
                         .map(|w| format!("\"{}\"", json_escape(w)))
@@ -5147,11 +5226,11 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
             }
         }
         "copy-last" => {
-            let text = engine_arc.lock().unwrap().last_text.clone();
-            if text.is_empty() {
+            let eng = engine_arc.lock().unwrap();
+            if !eng.cfg.history_enabled || eng.last_text.is_empty() {
                 "ERR no recent dictation\n".to_string()
             } else {
-                match wl_copy_text(&text) {
+                match wl_copy_text(&eng.last_text) {
                     Ok(()) => "OK copied\n".to_string(),
                     Err(e) => format!("ERR {e}\n"),
                 }
@@ -5166,12 +5245,23 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                         .and_then(|s| s.parse::<usize>().ok())
                         .unwrap_or(20)
                         .min(60);
-                    format!("{}\n", read_history_json(limit))
+                    let eng = engine_arc.lock().unwrap();
+                    let _io = HISTORY_IO_LOCK.lock().unwrap();
+                    if !eng.cfg.history_enabled {
+                        "[]\n".to_string()
+                    } else {
+                        format!("{}\n", read_history_json(limit))
+                    }
                 }
                 "copy" => {
                     let Some(idx) = parts.get(2).and_then(|s| s.parse::<usize>().ok()) else {
                         return "ERR usage: history copy <index>\n".to_string();
                     };
+                    let eng = engine_arc.lock().unwrap();
+                    let _io = HISTORY_IO_LOCK.lock().unwrap();
+                    if !eng.cfg.history_enabled {
+                        return "ERR history is disabled\n".to_string();
+                    }
                     match read_history_entry_text(idx) {
                         Some(text) if !text.is_empty() => match wl_copy_text(&text) {
                             Ok(()) => "OK copied\n".to_string(),
@@ -5197,35 +5287,39 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     "OK cleared\n".to_string()
                 }
                 "retry" => {
-                    let retry_gen = HISTORY_GEN.load(Ordering::SeqCst);
                     let Some(idx) = parts.get(2).and_then(|s| s.parse::<usize>().ok()) else {
                         return "ERR usage: history retry <index>\n".to_string();
                     };
-                    let Some(line) = read_history_raw_line(idx) else {
-                        return "ERR history entry not found\n".to_string();
-                    };
-                    if !line.contains("\"failed\":true") {
-                        return "ERR history entry did not fail\n".to_string();
-                    }
-                    let Some(audio_file) = extract_json_string_field(&line, "audio") else {
-                        return "ERR failed entry has no saved audio\n".to_string();
-                    };
-                    if !extras::is_valid_failed_audio_name(&audio_file) {
-                        return "ERR invalid saved audio reference\n".to_string();
-                    }
-                    let wav_path = extras::failed_audio_dir().join(&audio_file);
-                    let pcm = match extras::read_wav_16k_mono(&wav_path) {
-                        Ok(p) => p,
-                        Err(e) => return format!("ERR {e}\n"),
-                    };
-                    let dur_s = pcm.len() as f32 / 16000.0;
-                    let (lm, cfg, last_det, hw, rep) = {
+                    let (retry_gen, orig_line, wav_path, lm, cfg, last_det, hw, rep) = {
                         let mut eng = engine_arc.lock().unwrap();
+                        let (retry_gen, orig_line, wav_path) = {
+                            let _io = HISTORY_IO_LOCK.lock().unwrap();
+                            if !eng.cfg.history_enabled {
+                                return "ERR history is disabled\n".to_string();
+                            }
+                            let retry_gen = HISTORY_GEN.load(Ordering::SeqCst);
+                            let Some(line) = read_history_raw_line(idx) else {
+                                return "ERR history entry not found\n".to_string();
+                            };
+                            if !line.contains("\"failed\":true") {
+                                return "ERR history entry did not fail\n".to_string();
+                            }
+                            let Some(audio_file) = extract_json_string_field(&line, "audio") else {
+                                return "ERR failed entry has no saved audio\n".to_string();
+                            };
+                            if !extras::is_valid_failed_audio_name(&audio_file) {
+                                return "ERR invalid saved audio reference\n".to_string();
+                            }
+                            (retry_gen, line, extras::failed_audio_dir().join(&audio_file))
+                        };
                         let lm = match eng.ensure_loaded() {
                             Ok(lm) => lm,
                             Err(e) => return format!("ERR {e}\n"),
                         };
                         (
+                            retry_gen,
+                            orig_line,
+                            wav_path,
                             lm,
                             eng.cfg.clone(),
                             eng.last_detected_lang.clone(),
@@ -5233,6 +5327,19 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                             eng.replacements.clone(),
                         )
                     };
+                    let pcm = match extras::read_wav_16k_mono(&wav_path) {
+                        Ok(p) => p,
+                        Err(e) => return format!("ERR {e}\n"),
+                    };
+                    if !is_history_retry_valid(
+                        engine_arc.lock().unwrap().cfg.history_enabled,
+                        &HISTORY_GEN,
+                        retry_gen,
+                    ) {
+                        drop(pcm);
+                        return "ERR history retry invalidated\n".to_string();
+                    }
+                    let dur_s = pcm.len() as f32 / 16000.0;
                     let pref = cfg.preferred_variants();
                     let res = run_transcription_job(
                         &lm.registry,
@@ -5250,9 +5357,17 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                     match res {
                         Ok((text, lang, ms)) => {
                             if text.is_empty() {
-                                return "ERR no speech detected\n".to_string();
+                                let valid = is_history_retry_valid(
+                                    engine_arc.lock().unwrap().cfg.history_enabled,
+                                    &HISTORY_GEN,
+                                    retry_gen,
+                                );
+                                return if valid {
+                                    "ERR no speech detected\n".to_string()
+                                } else {
+                                    "ERR history retry invalidated\n".to_string()
+                                };
                             }
-                            let _ = wl_copy_text(&text);
                             let ts = SystemTime::now()
                                 .duration_since(UNIX_EPOCH)
                                 .map(|d| d.as_secs())
@@ -5265,38 +5380,56 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                                 ms,
                                 json_escape(&text)
                             );
-                            {
+                            let commit_res: Result<bool, &'static str> = {
                                 let mut eng = engine_arc.lock().unwrap();
-                                {
-                                    let _io = HISTORY_IO_LOCK.lock().unwrap();
-                                    let valid_retry = eng.cfg.history_enabled
-                                        && HISTORY_GEN.load(Ordering::SeqCst) == retry_gen;
-                                    if valid_retry {
-                                        let _ = replace_history_entry(idx, &new_line);
-                                    }
+                                let _io = HISTORY_IO_LOCK.lock().unwrap();
+                                if !is_history_retry_valid(
+                                    eng.cfg.history_enabled,
+                                    &HISTORY_GEN,
+                                    retry_gen,
+                                ) {
+                                    Err("ERR history retry invalidated\n")
+                                } else if !replace_history_entry_matching(&orig_line, &new_line) {
+                                    Err("ERR history entry no longer present\n")
+                                } else {
+                                    // Copy to clipboard and commit state while holding locks so a
+                                    // concurrent disable/clear or duplicate retry cannot race with output.
+                                    let copied = wl_copy_text(&text).is_ok();
                                     let _ = fs::remove_file(&wav_path);
-                                }
-                                if eng.cfg.history_enabled
-                                    && HISTORY_GEN.load(Ordering::SeqCst) == retry_gen
-                                {
                                     eng.last_text = text.clone();
                                     eng.last_lang = lang.clone();
+                                    eng.last_detected_lang = lang.clone();
                                     eng.last_ms = ms;
                                     eng.last_dur = dur_s;
-                                } else {
-                                    eng.last_text.clear();
-                                    eng.last_lang.clear();
-                                    eng.last_ms = 0;
-                                    eng.last_dur = 0.0;
+                                    eng.stats.record(dur_s, &text);
+                                    eng.broadcast_state();
+                                    Ok(copied)
                                 }
-                                eng.last_detected_lang = lang.clone();
-                                eng.stats.record(dur_s, &text);
-                                eng.broadcast_state();
-                            }
-                            notify("✓ TinyASR Retry Recovered", "Copied recovered text to clipboard", 2600);
+                            };
+                            let copied = match commit_res {
+                                Ok(c) => c,
+                                Err(msg) => return msg.to_string(),
+                            };
+                            let note = if copied {
+                                "Copied recovered text to clipboard"
+                            } else {
+                                "Recovered text saved to history (clipboard copy failed)"
+                            };
+                            notify("✓ TinyASR Retry Recovered", note, 2600);
                             format!("OK [{lang}, {ms} ms] {text}\n")
                         }
-                        Err(e) => format!("ERR {e}\n"),
+                        Err(e) => {
+                            let valid = is_history_retry_valid(
+                                engine_arc.lock().unwrap().cfg.history_enabled,
+                                &HISTORY_GEN,
+                                retry_gen,
+                            );
+                            if valid {
+                                format!("ERR {e}\n")
+                            } else {
+                                "ERR history retry invalidated\n".to_string()
+                            }
+                        }
                     }
                 }
                 _ => "ERR usage: history <list [N]|copy <index>|retry <index>|clear>\n".to_string(),
@@ -5852,6 +5985,37 @@ mod tests {
             "text/plain;charset=utf-8",
             "UTF8_STRING"
         ]));
+    }
+
+    #[test]
+    fn replace_history_entry_matching_handles_index_shift_and_missing_entry() {
+        let dir = runtime_dir().join(format!("tinyasr-hist-match-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("history.jsonl");
+        let orig = "{\"ts\":1,\"failed\":true,\"audio\":\"1.wav\"}";
+        let newer = "{\"ts\":2,\"lang\":\"en\",\"dur\":1.0,\"ms\":50,\"text\":\"newer\"}";
+        let recovered = "{\"ts\":3,\"lang\":\"en\",\"dur\":1.0,\"ms\":40,\"text\":\"recovered\"}";
+        fs::write(&path, format!("{orig}\n{newer}\n")).unwrap();
+
+        assert!(replace_history_entry_matching_at(&path, orig, recovered));
+        let content = fs::read_to_string(&path).unwrap();
+        assert_eq!(content, format!("{recovered}\n{newer}\n"));
+
+        // Missing/cleared file must not be recreated.
+        fs::remove_file(&path).unwrap();
+        assert!(!replace_history_entry_matching_at(&path, orig, recovered));
+        assert!(!path.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn history_retry_validity_requires_enabled_and_matching_generation() {
+        let g = AtomicU64::new(5);
+        assert!(is_history_retry_valid(true, &g, 5));
+        assert!(!is_history_retry_valid(false, &g, 5));
+        g.fetch_add(1, Ordering::SeqCst);
+        assert!(!is_history_retry_valid(true, &g, 5));
     }
 
     #[test]

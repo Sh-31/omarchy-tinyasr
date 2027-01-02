@@ -27,7 +27,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::{
     MAX_RECORDING_SAMPLES, config_dir, data_dir, default_models_dir, ensure_private_dir,
-    extract_json_string_field, history_path, json_escape, run_command_stdout_bounded,
+    extract_json_string_field, json_escape, run_command_stdout_bounded,
     socket_path, write_private_file_atomic,
 };
 
@@ -1030,7 +1030,7 @@ fn looks_like_technical_term(tok: &str) -> bool {
         || (has_digit && has_lower)
 }
 
-pub fn suggest_vocab_terms(existing: &[String]) -> Vec<String> {
+pub fn suggest_vocab_terms(existing: &[String], history_snapshot: Option<&str>) -> Vec<String> {
     let existing_lc: HashSet<String> = existing.iter().map(|s| s.to_ascii_lowercase()).collect();
     let stopwords: HashSet<&'static str> = [
         "the", "and", "for", "with", "this", "that", "from", "your", "file", "open", "new",
@@ -1076,10 +1076,13 @@ pub fn suggest_vocab_terms(existing: &[String]) -> Vec<String> {
             scanned += 1;
             let content = OpenOptions::new()
                 .read(true)
-                .custom_flags(crate::LINUX_O_NOFOLLOW)
+                .custom_flags(crate::LINUX_O_NOFOLLOW | crate::LINUX_O_NONBLOCK)
                 .open(&p)
                 .ok()
                 .and_then(|f| {
+                    if !f.metadata().ok()?.file_type().is_file() {
+                        return None;
+                    }
                     let mut buf = Vec::new();
                     f.take(64 * 1024).read_to_end(&mut buf).ok()?;
                     String::from_utf8(buf).ok()
@@ -1121,8 +1124,8 @@ pub fn suggest_vocab_terms(existing: &[String]) -> Vec<String> {
         }
     }
 
-    // 3. Rare / technical terms from recent history.
-    if let Ok(hist) = fs::read_to_string(history_path()) {
+    // 3. Rare / technical terms from recent history snapshot (caller gates on history_enabled + HISTORY_GEN).
+    if let Some(hist) = history_snapshot {
         for line in hist.lines().rev().take(60) {
             if let Some(txt) = extract_json_string_field(line, "text") {
                 for tok in txt.split_whitespace() {
@@ -1135,6 +1138,50 @@ pub fn suggest_vocab_terms(existing: &[String]) -> Vec<String> {
         }
     }
 
+    found.sort_by_key(|s| s.to_ascii_lowercase());
+    found.truncate(30);
+    found
+}
+
+/// Merge rare/technical terms from an already-validated `history.jsonl` snapshot into `base`.
+pub fn merge_history_vocab_suggestions(
+    mut found: Vec<String>,
+    existing: &[String],
+    hist: &str,
+) -> Vec<String> {
+    let existing_lc: HashSet<String> = existing.iter().map(|s| s.to_ascii_lowercase()).collect();
+    let stopwords: HashSet<&'static str> = [
+        "the", "and", "for", "with", "this", "that", "from", "your", "file", "open", "new",
+        "app", "settings", "system", "editor", "browser", "terminal", "client", "viewer", "linux",
+        "desktop", "manager", "player", "office", "home", "http", "https", "true", "false", "null",
+        "all", "but", "not", "you", "can", "are", "was", "has", "had", "one", "two", "use",
+    ]
+    .into_iter()
+    .collect();
+    let mut seen: HashSet<String> = found.iter().map(|s| s.to_ascii_lowercase()).collect();
+    for line in hist.lines().rev().take(60) {
+        if let Some(txt) = extract_json_string_field(line, "text") {
+            for tok in txt.split_whitespace() {
+                let raw = clean_word_token(tok);
+                if !looks_like_technical_term(raw) {
+                    continue;
+                }
+                let t = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_');
+                let lc = t.to_ascii_lowercase();
+                if t.len() < 3
+                    || t.len() > 36
+                    || existing_lc.contains(&lc)
+                    || stopwords.contains(lc.as_str())
+                    || t.bytes().all(|b| b.is_ascii_digit())
+                {
+                    continue;
+                }
+                if seen.insert(lc) {
+                    found.push(t.to_string());
+                }
+            }
+        }
+    }
     found.sort_by_key(|s| s.to_ascii_lowercase());
     found.truncate(30);
     found
