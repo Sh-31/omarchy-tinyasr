@@ -2503,35 +2503,60 @@ fn join_words(words: &[Word]) -> String {
 
 // ---------- Active Recording + Live Level Metering + Live Streaming Preview ----------
 
+/// Final transcript produced while recording: words, exact model language, and ms spent after capture ended.
+type FinalResult = (Vec<Word>, String, u128);
+
+fn spawn_parec(device: &str) -> Result<Child, String> {
+    let mut cmd = Command::new("parec");
+    cmd.args([
+        "--format=float32le",
+        "--rate=16000",
+        "--channels=1",
+        "--latency-msec=40",
+        "--client-name=tinyasr-dictate",
+    ]);
+    if !device.is_empty() && device != "@DEFAULT_SOURCE@" {
+        cmd.arg(format!("--device={device}"));
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("failed to start parec: {e}"))
+}
+
 struct Recording {
-    child: Option<Child>,
+    child: Arc<Mutex<Option<Child>>>,
     buf: Arc<Mutex<Vec<f32>>>,
     reader: Option<JoinHandle<()>>,
     streamer: Option<JoinHandle<()>>,
+    finalizer: Option<JoinHandle<Option<(Vec<Word>, String)>>>,
     stop_flag: Arc<AtomicBool>,
+    cancel_flag: Arc<AtomicBool>,
+    last_voice_ms: Arc<AtomicU64>,
     started: Instant,
     ducker: Arc<MediaDuckManager>,
-    ducked: Vec<DuckedStream>,
+    duck_job: Option<JoinHandle<Vec<DuckedStream>>>,
     duck_session: bool,
 }
 
 impl Drop for Recording {
     fn drop(&mut self) {
+        self.cancel_flag.store(true, Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
-        if let Some(mut c) = self.child.take() {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
             let _ = c.kill();
             let _ = c.wait();
         }
-        if self.duck_session {
-            self.duck_session = false;
-            self.ducker.restore(std::mem::take(&mut self.ducked));
-        }
+        self.restore_ducked_media();
         if let Some(h) = self.reader.take() {
             let _ = h.join();
         }
         if let Some(h) = self.streamer.take() {
             let _ = h.join();
         }
+        // The finalizer sees the cancel flag / closed channel and exits on its own; never block on it here.
+        self.finalizer.take();
     }
 }
 
@@ -2547,59 +2572,83 @@ impl Recording {
         broadcaster: Broadcaster,
         ducker: Arc<MediaDuckManager>,
     ) -> Result<Self, String> {
-        let effective_mic = if is_valid_mic_name(&cfg.mic) && source_exists(&cfg.mic) {
+        let initial_mic = if is_valid_mic_name(&cfg.mic) && !cfg.mic.is_empty() {
             cfg.mic.clone()
         } else {
-            notify("TinyASR Microphone", "Saved mic disconnected; using System Default", 2500);
             "@DEFAULT_SOURCE@".to_string()
         };
 
-        let duck_session = cfg.duck;
-        let ducked = if duck_session {
-            ducker.duck()
-        } else {
-            Vec::new()
-        };
-
-        let mut cmd = Command::new("parec");
-        cmd.args([
-            "--format=float32le",
-            "--rate=16000",
-            "--channels=1",
-            "--latency-msec=40",
-            "--client-name=tinyasr-dictate",
-        ]);
-        if !effective_mic.is_empty() && effective_mic != "@DEFAULT_SOURCE@" {
-            cmd.arg(format!("--device={effective_mic}"));
-        }
-
-        let mut child = cmd
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| {
-                if duck_session {
-                    ducker.restore(ducked.clone());
-                }
-                format!("failed to start parec: {e}")
-            })?;
+        // Start capture immediately with zero blocking subprocesses (no pactl / paplay ahead of
+        // parec). If a saved non-default mic is gone, the reader thread falls back on EOF.
+        let mut child = spawn_parec(&initial_mic)?;
 
         let mut stdout = match child.stdout.take() {
             Some(s) => s,
             None => {
                 let _ = child.kill();
                 let _ = child.wait();
-                if duck_session {
-                    ducker.restore(ducked);
-                }
                 return Err("parec stdout not captured".to_string());
             }
         };
+        let child_arc = Arc::new(Mutex::new(Some(child)));
+
+        let duck_session = cfg.duck;
+        let duck_job = if duck_session {
+            let d = Arc::clone(&ducker);
+            Some(thread::spawn(move || d.duck()))
+        } else {
+            None
+        };
+
         let buf = Arc::new(Mutex::new(Vec::<f32>::with_capacity(16000 * 15)));
         let buf_clone = Arc::clone(&buf);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let last_voice_ms = Arc::new(AtomicU64::new(0));
+        let shared_auto_lang: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let started = Instant::now();
+
+        // Final transcript is decoded incrementally while the user is still speaking, with the
+        // same engine, beam, and hotwords as the one-shot path, so release only has to finish the
+        // last sentence instead of re-decoding the whole recording.
+        let (final_tx, final_rx) = mpsc::channel::<Vec<f32>>();
+        let finalizer = {
+            let registry = Arc::clone(&registry);
+            let lid = lid.clone();
+            let req_lang = cfg.lang.clone();
+            let pref = cfg.preferred_variants();
+            let last_det = last_detected_lang.clone();
+            let hotwords = hotwords.clone();
+            let beam = cfg.beam;
+            let cancel = Arc::clone(&cancel_flag);
+            let shared_lang = if cfg.lang == "auto" {
+                Some(Arc::clone(&shared_auto_lang))
+            } else {
+                None
+            };
+            Some(thread::spawn(move || {
+                let mut inc = IncrementalFinal::new(
+                    &registry,
+                    lid.as_deref(),
+                    &req_lang,
+                    pref,
+                    last_det,
+                    beam,
+                    hotwords,
+                    shared_lang,
+                );
+                while let Ok(chunk) = final_rx.recv() {
+                    if cancel.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    inc.push(&chunk);
+                }
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                inc.finish()
+            }))
+        };
 
         let (stream_tx, stream_rx): (Option<SyncSender<Vec<f32>>>, Option<Receiver<Vec<f32>>>) =
             if cfg.live_preview {
@@ -2611,16 +2660,65 @@ impl Recording {
 
         let bcast_lvl = broadcaster.clone();
         let stop_reader = Arc::clone(&stop_flag);
+        let child_arc_reader = Arc::clone(&child_arc);
+        let last_voice_reader = Arc::clone(&last_voice_ms);
+        let reader_mic = initial_mic;
         let reader = thread::spawn(move || {
             let mut raw = [0u8; 2560];
             let mut leftover = Vec::<u8>::new();
             let mut chunk_f32 = Vec::<f32>::with_capacity(640);
             let mut bars = [0.08f32; 9];
             let mut last_emit = Instant::now();
+            let mut total_samples_read: usize = 0;
+            let mut tried_fallback = false;
 
             loop {
                 match stdout.read(&mut raw) {
-                    Ok(0) | Err(_) => break,
+                    Ok(0) => {
+                        if total_samples_read == 0
+                            && !tried_fallback
+                            && !stop_reader.load(Ordering::Relaxed)
+                            && reader_mic != "@DEFAULT_SOURCE@"
+                        {
+                            tried_fallback = true;
+                            if !source_exists(&reader_mic) {
+                                notify(
+                                    "TinyASR Microphone",
+                                    "Saved mic disconnected; using System Default",
+                                    2500,
+                                );
+                                if !stop_reader.load(Ordering::Relaxed) {
+                                    if let Ok(mut fb) = spawn_parec("@DEFAULT_SOURCE@") {
+                                        if let Some(fb_out) = fb.stdout.take() {
+                                            let old = child_arc_reader.lock().unwrap().replace(fb);
+                                            if let Some(mut o) = old {
+                                                let _ = o.kill();
+                                                let _ = o.wait();
+                                            }
+                                            // Re-check stop flag so a simultaneous stop cannot orphan the fallback parec.
+                                            if stop_reader.load(Ordering::Relaxed) {
+                                                if let Some(mut cur) =
+                                                    child_arc_reader.lock().unwrap().take()
+                                                {
+                                                    let _ = cur.kill();
+                                                    let _ = cur.wait();
+                                                }
+                                                break;
+                                            }
+                                            stdout = fb_out;
+                                            leftover.clear();
+                                            continue;
+                                        } else {
+                                            let _ = fb.kill();
+                                            let _ = fb.wait();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        break;
+                    }
+                    Err(_) => break,
                     Ok(n) => {
                         leftover.extend_from_slice(&raw[..n]);
                         let usable = leftover.len() - (leftover.len() % 4);
@@ -2633,6 +2731,13 @@ impl Recording {
                                 chunk_f32.push(v);
                             }
                             leftover.drain(..usable);
+                            total_samples_read += chunk_f32.len();
+
+                            let rms = (sum_sq / chunk_f32.len().max(1) as f32).sqrt();
+                            if rms >= 0.012 {
+                                last_voice_reader
+                                    .store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                            }
 
                             {
                                 let mut guard = buf_clone.lock().unwrap();
@@ -2640,6 +2745,9 @@ impl Recording {
                                     let room = MAX_RECORDING_SAMPLES - guard.len();
                                     let take = room.min(chunk_f32.len());
                                     guard.extend_from_slice(&chunk_f32[..take]);
+                                    if take > 0 {
+                                        let _ = final_tx.send(chunk_f32[..take].to_vec());
+                                    }
                                 }
                             }
 
@@ -2653,7 +2761,6 @@ impl Recording {
                                 && last_emit.elapsed() >= Duration::from_millis(45)
                             {
                                 last_emit = Instant::now();
-                                let rms = (sum_sq / chunk_f32.len().max(1) as f32).sqrt();
                                 let level = (rms * 7.5).clamp(0.0, 1.0);
                                 let weights = [0.42f32, 0.62, 0.80, 0.94, 1.0, 0.94, 0.80, 0.62, 0.42];
                                 let t = started.elapsed().as_secs_f32();
@@ -2682,6 +2789,7 @@ impl Recording {
             let pref_variants = cfg.preferred_variants();
             let stop_stream = Arc::clone(&stop_flag);
             let bcast_stream = broadcaster.clone();
+            let shared_auto_lang_stream = Arc::clone(&shared_auto_lang);
 
             Some(thread::spawn(move || {
                 let mut active_lang = if req_lang == "auto" {
@@ -2736,6 +2844,14 @@ impl Recording {
                                     let min_p = if next_lid_idx == 1 { 0.72 } else { 0.60 };
                                     if let Some((det, p)) = lid_model.detect(&voiced, &cand_refs) {
                                         let target = registry.resolve_variant(&det, &pref_variants);
+                                        if (next_lid_idx == 2 && p >= 0.85)
+                                            || (next_lid_idx == 3 && p >= 0.60)
+                                        {
+                                            let mut slot = shared_auto_lang_stream.lock().unwrap();
+                                            if slot.is_none() {
+                                                *slot = Some(target.clone());
+                                            }
+                                        }
                                         if p >= min_p && target != active_lang {
                                             active_lang = target;
                                             committed.clear();
@@ -2784,13 +2900,13 @@ impl Recording {
                                                 ));
                                             }
                                             if next_lid_idx >= lid_checkpoints.len() {
-                                                all_pcm.clear();
+                                                all_pcm = Vec::new();
                                             }
                                             continue;
                                         }
                                     }
                                     if next_lid_idx >= lid_checkpoints.len() {
-                                        all_pcm.clear();
+                                        all_pcm = Vec::new();
                                     }
                                 }
                             }
@@ -2844,42 +2960,286 @@ impl Recording {
         };
 
         Ok(Self {
-            child: Some(child),
+            child: child_arc,
             buf,
             reader: Some(reader),
             streamer,
+            finalizer,
             stop_flag,
+            cancel_flag,
+            last_voice_ms,
             started,
             ducker,
-            ducked,
+            duck_job,
             duck_session,
         })
     }
 
-    fn stop(mut self, drain_tail: bool) -> (Vec<f32>, Duration) {
+    fn restore_ducked_media(&mut self) {
+        if self.duck_session {
+            self.duck_session = false;
+            let ducked = self
+                .duck_job
+                .take()
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            self.ducker.restore(ducked);
+        }
+    }
+
+    /// Stops capture. With `drain_tail` (normal release) also returns the incrementally decoded
+    /// final transcript when available; `None` means the caller must use the one-shot path.
+    fn stop(mut self, drain_tail: bool) -> (Vec<f32>, Duration, Option<FinalResult>) {
         let dur = self.started.elapsed();
+        if !drain_tail {
+            self.cancel_flag.store(true, Ordering::SeqCst);
+        }
         self.stop_flag.store(true, Ordering::SeqCst);
         if drain_tail {
-            thread::sleep(Duration::from_millis(160));
+            // Wait at least 60 ms to flush PipeWire's 40 ms buffer, then exit early once 120 ms of
+            // post-speech silence has elapsed (capped at 160 ms total).
+            let tail_start = Instant::now();
+            thread::sleep(Duration::from_millis(60));
+            while tail_start.elapsed() < Duration::from_millis(160) {
+                let now_ms = self.started.elapsed().as_millis() as u64;
+                let last_v = self.last_voice_ms.load(Ordering::Relaxed);
+                if now_ms >= last_v.saturating_add(120) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
         }
-        if let Some(mut child) = self.child.take() {
+        if let Some(mut child) = self.child.lock().unwrap().take() {
             let _ = child.kill();
             let _ = child.wait();
         }
-        // Restore ducked media immediately once capture ends, without waiting on the live preview
-        // streamer thread to finish draining.
-        if self.duck_session {
-            self.duck_session = false;
-            self.ducker.restore(std::mem::take(&mut self.ducked));
-        }
+        // Restore ducked media immediately once capture ends, without waiting on decoding.
+        self.restore_ducked_media();
+        // Reader exit drops the finalizer's sender, which tells it the audio has ended.
         if let Some(h) = self.reader.take() {
             let _ = h.join();
         }
+        let t_tail = Instant::now();
+        let fin = if drain_tail {
+            self.finalizer
+                .take()
+                .and_then(|h| h.join().ok())
+                .flatten()
+                .map(|(words, lang)| (words, lang, t_tail.elapsed().as_millis()))
+        } else {
+            self.finalizer.take();
+            None
+        };
         if let Some(h) = self.streamer.take() {
             let _ = h.join();
         }
         let samples = std::mem::take(&mut *self.buf.lock().unwrap());
-        (samples, dur)
+        (samples, dur, fin)
+    }
+}
+
+// ---------- Incremental Final Transcription (decode while speaking) ----------
+
+/// Voiced audio for high-confidence early auto-LID commit (2.0 s, matching streamer checkpoint 2).
+const FINAL_LID_EARLY_VOICED: usize = 32_000;
+/// Voiced audio needed before auto language detection commits unconditionally (same 4 s as streamer checkpoint 3).
+const FINAL_LID_MIN_VOICED: usize = 64_000;
+/// Re-probe language detection after every extra second of audio until it commits.
+const FINAL_LID_PROBE_STEP: usize = 16_000;
+/// Commit a language after this much audio even if speech is sparse, so probing never repeats forever.
+const FINAL_LID_MAX_WAIT: usize = 16_000 * 20;
+/// Pull decoded pieces every 0.32 s of new audio.
+const FINAL_POLL_SAMPLES: usize = 5_120;
+
+struct IncrementalFinal<'m> {
+    registry: &'m ModelRegistry,
+    lid: Option<&'m tinyasr::lid::Model>,
+    pref: HashMap<String, String>,
+    last_det: String,
+    beam: usize,
+    hotwords: Vec<String>,
+    shared_auto_lang: Option<Arc<Mutex<Option<String>>>>,
+    lang: Option<String>,
+    pre: Vec<f32>,
+    next_probe: usize,
+    tr: Option<Transcription<'m>>,
+    exact_lang: String,
+    words: Vec<Word>,
+    since_poll: usize,
+    failed: bool,
+}
+
+impl<'m> IncrementalFinal<'m> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        registry: &'m ModelRegistry,
+        lid: Option<&'m tinyasr::lid::Model>,
+        req_lang: &str,
+        pref: HashMap<String, String>,
+        last_det: String,
+        beam: usize,
+        hotwords: Vec<String>,
+        shared_auto_lang: Option<Arc<Mutex<Option<String>>>>,
+    ) -> Self {
+        let mut failed = false;
+        let lang = if req_lang == "auto" {
+            let cands = &registry.lid_candidates;
+            if cands.len() <= 1 {
+                Some(registry.resolve_variant(
+                    cands.first().map(String::as_str).unwrap_or("en"),
+                    &pref,
+                ))
+            } else if lid.is_none() {
+                Some(registry.resolve_variant(&last_det, &pref))
+            } else {
+                None
+            }
+        } else {
+            let norm = registry.normalize_lang(req_lang);
+            failed = norm.is_none();
+            norm
+        };
+        let mut s = Self {
+            registry,
+            lid,
+            pref,
+            last_det,
+            beam,
+            hotwords,
+            shared_auto_lang,
+            lang,
+            pre: Vec::new(),
+            next_probe: FINAL_LID_EARLY_VOICED,
+            tr: None,
+            exact_lang: String::new(),
+            words: Vec::new(),
+            since_poll: 0,
+            failed,
+        };
+        if s.lang.is_some() && !s.failed {
+            s.begin();
+        }
+        s
+    }
+
+    fn adopt_shared_lang(&mut self) {
+        if self.lang.is_none() {
+            if let Some(shared) = self.shared_auto_lang.as_ref() {
+                if let Some(lang) = shared.lock().unwrap().clone() {
+                    self.lang = Some(lang);
+                }
+            }
+        }
+    }
+
+    fn push(&mut self, chunk: &[f32]) {
+        if self.failed || chunk.is_empty() {
+            return;
+        }
+        if let Some(tr) = self.tr.as_mut() {
+            tr.push(chunk);
+            self.since_poll += chunk.len();
+            if self.since_poll >= FINAL_POLL_SAMPLES {
+                self.since_poll = 0;
+                while let Some(piece) = tr.next() {
+                    self.words.extend(piece);
+                }
+            }
+            return;
+        }
+        self.pre.extend_from_slice(chunk);
+        self.adopt_shared_lang();
+        if self.lang.is_none() && self.pre.len() >= self.next_probe {
+            self.probe_lang();
+        }
+        if self.lang.is_some() {
+            self.begin();
+        }
+    }
+
+    fn probe_lang(&mut self) {
+        self.next_probe = self.pre.len() + FINAL_LID_PROBE_STEP;
+        let Some(lid) = self.lid else {
+            return;
+        };
+        let speech = lid.speech(&self.pre);
+        let voiced = speech.as_ref().map_or(0, Vec::len);
+        if voiced >= FINAL_LID_EARLY_VOICED && voiced < FINAL_LID_MIN_VOICED {
+            if let Some(ref s) = speech {
+                let cands: Vec<&str> =
+                    self.registry.lid_candidates.iter().map(String::as_str).collect();
+                if let Some((det, p)) = lid.detect(s, &cands) {
+                    if p >= 0.85 {
+                        self.lang = Some(self.registry.resolve_variant(&det, &self.pref));
+                        return;
+                    }
+                }
+            }
+            if self.pre.len() < FINAL_LID_MAX_WAIT {
+                return;
+            }
+        }
+        if voiced >= FINAL_LID_MIN_VOICED || self.pre.len() >= FINAL_LID_MAX_WAIT {
+            self.lang = Some(detect_auto_lang(
+                self.registry,
+                lid,
+                &self.pre,
+                speech,
+                &self.pref,
+                &self.last_det,
+            ));
+        }
+    }
+
+    fn begin(&mut self) {
+        let Some(lang) = self.lang.clone() else {
+            return;
+        };
+        let registry: &'m ModelRegistry = self.registry;
+        let Some((model, exact)) = registry.model_for(&lang) else {
+            self.failed = true;
+            return;
+        };
+        let mut tr = match Transcription::new(model, &exact, self.beam) {
+            Ok(t) => t,
+            Err(_) => {
+                self.failed = true;
+                return;
+            }
+        };
+        if !self.hotwords.is_empty() {
+            let refs: Vec<&str> = self.hotwords.iter().map(String::as_str).collect();
+            tr.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE);
+        }
+        let pre = std::mem::take(&mut self.pre);
+        if !pre.is_empty() {
+            tr.push(&pre);
+            while let Some(piece) = tr.next() {
+                self.words.extend(piece);
+            }
+        }
+        self.exact_lang = exact;
+        self.tr = Some(tr);
+    }
+
+    /// End of audio: decode what is left. `None` if no language was committed yet (short clip) or
+    /// setup failed, in which case the caller falls back to the one-shot path over the whole clip.
+    fn finish(mut self) -> Option<(Vec<Word>, String)> {
+        if self.failed {
+            return None;
+        }
+        if self.tr.is_none() {
+            self.adopt_shared_lang();
+            if self.lang.is_some() {
+                self.begin();
+            }
+        }
+        let mut tr = self.tr.take()?;
+        tr.finish();
+        while let Some(piece) = tr.next() {
+            self.words.extend(piece);
+        }
+        Some((self.words, self.exact_lang))
     }
 }
 
@@ -3010,6 +3370,33 @@ impl Engine {
     }
 }
 
+/// Trim leading and trailing silence using Silero VAD ranges while preserving internal pauses
+/// for `Transcription`, and simultaneously build the concatenated voiced audio slice for LID.
+fn trim_outer_silence_with_ranges<'a>(
+    pcm: &'a [f32],
+    ranges: &[(usize, usize)],
+) -> (&'a [f32], Vec<f32>) {
+    if ranges.is_empty() {
+        return (&[], Vec::new());
+    }
+    let len = pcm.len();
+    let first = ranges.first().unwrap().0.min(len);
+    let last = ranges.last().unwrap().1.min(len).max(first);
+    let total_voiced: usize = ranges
+        .iter()
+        .map(|&(s, e)| e.min(len).saturating_sub(s.min(len)))
+        .sum();
+    let mut voiced = Vec::with_capacity(total_voiced);
+    for &(s, e) in ranges {
+        let s = s.min(len);
+        let e = e.min(len);
+        if e > s {
+            voiced.extend_from_slice(&pcm[s..e]);
+        }
+    }
+    (&pcm[first..last], voiced)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_transcription_job(
     registry: &ModelRegistry,
@@ -3024,28 +3411,38 @@ fn run_transcription_job(
 ) -> Result<(String, String, u128), String> {
     let t0 = Instant::now();
 
+    let (decode_pcm, voiced_opt): (&[f32], Option<Vec<f32>>) = if let Some(lid_model) = lid {
+        match lid_model.speech_ranges(pcm) {
+            Some(ranges) => {
+                if ranges.is_empty() {
+                    return Ok((
+                        String::new(),
+                        last_detected_lang.to_string(),
+                        t0.elapsed().as_millis(),
+                    ));
+                }
+                let (trimmed, voiced) = trim_outer_silence_with_ranges(pcm, &ranges);
+                (trimmed, Some(voiced))
+            }
+            None => (pcm, None),
+        }
+    } else {
+        (pcm, None)
+    };
+
     let resolved_lang: String = if req_lang == "auto" {
         let cands: Vec<&str> = registry.lid_candidates.iter().map(String::as_str).collect();
         if cands.len() <= 1 {
             registry.resolve_variant(cands.first().copied().unwrap_or("en"), pref_variants)
         } else if let Some(lid_model) = lid {
-            let speech = lid_model.speech(pcm).unwrap_or_else(|| pcm.to_vec());
-            let probe = if speech.len() >= 3200 { speech.as_slice() } else { pcm };
-            if let Some((detected, _prob)) = lid_model.detect(probe, &cands) {
-                registry.resolve_variant(&detected, pref_variants)
-            } else {
-                let probs = lid_model.predict_parallel(probe, tinyasr::lid::Mode::Fast);
-                let restricted = lid_model.restrict(&probs, &cands);
-                if let Some((top_lang, top_p)) = lid_model.top(&restricted, 1).into_iter().next() {
-                    if top_p >= 0.65 {
-                        registry.resolve_variant(top_lang, pref_variants)
-                    } else {
-                        registry.resolve_variant(last_detected_lang, pref_variants)
-                    }
-                } else {
-                    registry.resolve_variant(last_detected_lang, pref_variants)
-                }
-            }
+            detect_auto_lang(
+                registry,
+                lid_model,
+                decode_pcm,
+                voiced_opt,
+                pref_variants,
+                last_detected_lang,
+            )
         } else {
             registry.resolve_variant(last_detected_lang, pref_variants)
         }
@@ -3065,7 +3462,7 @@ fn run_transcription_job(
         tr.set_context_phrases(&refs, tinyasr::DEFAULT_CONTEXT_SCORE);
     }
 
-    for chunk in pcm.chunks(80_000) {
+    for chunk in decode_pcm.chunks(80_000) {
         tr.push(chunk);
     }
     tr.finish();
@@ -3079,6 +3476,55 @@ fn run_transcription_job(
     Ok((text, exact_lang, ms))
 }
 
+/// Auto language detection over `pcm` (its voiced part when long enough), restricted to installed packs.
+fn detect_auto_lang(
+    registry: &ModelRegistry,
+    lid_model: &tinyasr::lid::Model,
+    pcm: &[f32],
+    speech: Option<Vec<f32>>,
+    pref_variants: &HashMap<String, String>,
+    last_detected_lang: &str,
+) -> String {
+    let cands: Vec<&str> = registry.lid_candidates.iter().map(String::as_str).collect();
+    let speech = speech.unwrap_or_else(|| pcm.to_vec());
+    let probe = if speech.len() >= 3200 { speech.as_slice() } else { pcm };
+    if let Some((detected, _prob)) = lid_model.detect(probe, &cands) {
+        return registry.resolve_variant(&detected, pref_variants);
+    }
+    let probs = lid_model.predict_parallel(probe, tinyasr::lid::Mode::Fast);
+    let restricted = lid_model.restrict(&probs, &cands);
+    match lid_model.top(&restricted, 1).into_iter().next() {
+        Some((top_lang, top_p)) if top_p >= 0.65 => registry.resolve_variant(top_lang, pref_variants),
+        _ => registry.resolve_variant(last_detected_lang, pref_variants),
+    }
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+unsafe extern "C" {
+    fn malloc_trim(pad: usize) -> i32;
+    fn mallopt(param: i32, value: i32) -> i32;
+}
+
+/// Bound glibc per-thread malloc arenas before spawning threads so repeated IPC requests and
+/// recordings do not accumulate idle multi-megabyte arenas.
+fn configure_allocator() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc mallopt(M_ARENA_MAX, 2) is safe to call at startup before spawning worker threads.
+    unsafe {
+        const M_ARENA_MAX: i32 = -8;
+        mallopt(M_ARENA_MAX, 2);
+    }
+}
+
+/// Hand freed heap pages back to the OS after model loading or a dictation.
+fn release_free_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: glibc malloc_trim only releases unused pages; it is thread-safe and has no preconditions.
+    unsafe {
+        malloc_trim(0);
+    }
+}
+
 fn handle_start(eng: &mut Engine) -> String {
     if eng.recording.is_some() {
         return "ALREADY_RECORDING\n".to_string();
@@ -3086,7 +3532,6 @@ fn handle_start(eng: &mut Engine) -> String {
     if eng.transcribing {
         return "BUSY transcribing\n".to_string();
     }
-    play_sound(&eng.sounds.start, eng.cfg.sounds);
     match Recording::start(
         &eng.cfg,
         eng.last_detected_lang.clone(),
@@ -3101,6 +3546,7 @@ fn handle_start(eng: &mut Engine) -> String {
             eng.recording = Some(rec);
             eng.phase = "recording".to_string();
             eng.broadcast_state();
+            play_sound(&eng.sounds.start, eng.cfg.sounds);
             if !eng.broadcaster.has_clients() || eng.cfg.indicator == "off" {
                 notify("🎙 TinyASR", &format!("Listening — {}", lang_label(&eng.cfg.lang)), 30_000);
             }
@@ -3140,7 +3586,15 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
 
     let eng_bg = Arc::clone(engine_arc);
     thread::spawn(move || {
-        let (pcm, dur) = rec.stop(true);
+        struct TrimOnExit;
+        impl Drop for TrimOnExit {
+            fn drop(&mut self) {
+                release_free_memory();
+            }
+        }
+        let _trim = TrimOnExit;
+
+        let (pcm, dur, fin) = rec.stop(true);
         play_sound(&sounds.stop, cfg.sounds);
 
         if pcm.len() < 2400 {
@@ -3155,17 +3609,33 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
         }
 
         let pref_variants = cfg.preferred_variants();
-        match run_transcription_job(
-            &registry,
-            lid.as_deref(),
-            &pcm,
-            &cfg.lang,
-            &pref_variants,
-            &last_det,
-            cfg.beam,
-            &hotwords,
-            &replacements,
-        ) {
+        let mode = if fin.is_some() { "incremental" } else { "full" };
+        let result = match fin {
+            Some((words, lang, ms)) => Ok((
+                apply_replacements_with(&join_words(&words), &replacements),
+                lang,
+                ms,
+            )),
+            None => run_transcription_job(
+                &registry,
+                lid.as_deref(),
+                &pcm,
+                &cfg.lang,
+                &pref_variants,
+                &last_det,
+                cfg.beam,
+                &hotwords,
+                &replacements,
+            ),
+        };
+        drop(pcm);
+        if let Ok((_, ref lang, ms)) = result {
+            eprintln!(
+                "[tinyasr-dictate] final={mode} lang={lang} audio={:.2}s decode_after_release={ms}ms",
+                dur.as_secs_f32()
+            );
+        }
+        match result {
             Ok((text, lang, ms)) => {
                 if text.is_empty() {
                     let mut eng = eng_bg.lock().unwrap();
@@ -3231,6 +3701,7 @@ fn handle_stop(engine_arc: &Arc<Mutex<Engine>>) -> String {
 fn handle_cancel(eng: &mut Engine) -> String {
     if let Some(rec) = eng.recording.take() {
         let _ = rec.stop(false);
+        release_free_memory();
         play_sound(&eng.sounds.cancel, eng.cfg.sounds);
         eng.phase = "idle".to_string();
         eng.broadcast_state();
@@ -3542,6 +4013,79 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
                 _ => "ERR usage: history <list [N]|copy <index>|clear>\n".to_string(),
             }
         }
+        "transcribe-incremental" => {
+            // Replays a file through the live incremental path in 40 ms chunks and compares it with
+            // the one-shot path: same text expected, far less work left at "release".
+            let rest = trimmed
+                .strip_prefix("transcribe-incremental")
+                .map(str::trim)
+                .unwrap_or("");
+            let Some((lang_tok, path)) = rest.split_once(' ') else {
+                return "ERR usage: transcribe-incremental <audio_path> [lang]\n".to_string();
+            };
+            let path = path.trim();
+            let (reg, lid, cfg, last_det, hw, rep) = {
+                let eng = engine_arc.lock().unwrap();
+                (
+                    Arc::clone(&eng.registry),
+                    eng.lid.clone(),
+                    eng.cfg.clone(),
+                    eng.last_detected_lang.clone(),
+                    eng.hotwords.clone(),
+                    eng.replacements.clone(),
+                )
+            };
+            let req = if lang_tok == "-" { cfg.lang.clone() } else { lang_tok.to_string() };
+            let pref = cfg.preferred_variants();
+            let pcm = match decode_audio_ffmpeg(path) {
+                Ok(p) => p,
+                Err(e) => return format!("ERR {e}\n"),
+            };
+            let t_feed = Instant::now();
+            let mut inc = IncrementalFinal::new(
+                &reg,
+                lid.as_deref(),
+                &req,
+                pref.clone(),
+                last_det.clone(),
+                cfg.beam,
+                hw.clone(),
+                None,
+            );
+            for chunk in pcm.chunks(640) {
+                inc.push(chunk);
+            }
+            let feed_ms = t_feed.elapsed().as_millis();
+            let t_tail = Instant::now();
+            let inc_out = inc.finish();
+            let tail_ms = t_tail.elapsed().as_millis();
+            let full = run_transcription_job(
+                &reg,
+                lid.as_deref(),
+                &pcm,
+                &req,
+                &pref,
+                &last_det,
+                cfg.beam,
+                &hw,
+                &rep,
+            );
+            release_free_memory();
+            let audio_s = pcm.len() as f32 / 16000.0;
+            match (inc_out, full) {
+                (Some((words, lang)), Ok((full_text, full_lang, full_ms))) => {
+                    let inc_text = apply_replacements_with(&join_words(&words), &rep);
+                    format!(
+                        "OK audio={audio_s:.2}s incremental[lang={lang} feed={feed_ms}ms after_release={tail_ms}ms] full[lang={full_lang} {full_ms}ms] identical={}\nINC: {inc_text}\nFULL: {full_text}\n",
+                        inc_text == full_text
+                    )
+                }
+                (None, Ok((full_text, full_lang, full_ms))) => format!(
+                    "OK audio={audio_s:.2}s incremental[fallback: no language committed] full[lang={full_lang} {full_ms}ms]\nFULL: {full_text}\n"
+                ),
+                (_, Err(e)) => format!("ERR {e}\n"),
+            }
+        }
         "transcribe" => {
             let rest = trimmed
                 .strip_prefix("transcribe")
@@ -3565,20 +4109,25 @@ fn handle_command(engine_arc: &Arc<Mutex<Engine>>, line: &str) -> String {
             let req = if lang_tok == "-" { &cfg.lang } else { lang_tok };
             let pref = cfg.preferred_variants();
             match decode_audio_ffmpeg(path) {
-                Ok(pcm) => match run_transcription_job(
-                    &reg,
-                    lid.as_deref(),
-                    &pcm,
-                    req,
-                    &pref,
-                    &last_det,
-                    cfg.beam,
-                    &hw,
-                    &rep,
-                ) {
-                    Ok((text, lang, ms)) => format!("OK [{lang}, {ms} ms] {text}\n"),
-                    Err(e) => format!("ERR {e}\n"),
-                },
+                Ok(pcm) => {
+                    let res = run_transcription_job(
+                        &reg,
+                        lid.as_deref(),
+                        &pcm,
+                        req,
+                        &pref,
+                        &last_det,
+                        cfg.beam,
+                        &hw,
+                        &rep,
+                    );
+                    drop(pcm);
+                    release_free_memory();
+                    match res {
+                        Ok((text, lang, ms)) => format!("OK [{lang}, {ms} ms] {text}\n"),
+                        Err(e) => format!("ERR {e}\n"),
+                    }
+                }
                 Err(e) => format!("ERR {e}\n"),
             }
         }
@@ -3660,6 +4209,7 @@ fn decode_audio_ffmpeg(path: &str) -> Result<Vec<f32>, String> {
 }
 
 fn run_daemon(args: &[String]) -> Result<(), String> {
+    configure_allocator();
     let mut models_dir = default_models_dir();
     let mut threads: usize = 4;
 
@@ -3679,6 +4229,7 @@ fn run_daemon(args: &[String]) -> Result<(), String> {
     }
 
     let engine = Arc::new(Mutex::new(Engine::load(&models_dir, threads)?));
+    release_free_memory();
 
     let sock = socket_path();
     if let Ok(meta) = fs::symlink_metadata(&sock) {
@@ -3856,10 +4407,10 @@ fn main() {
         return;
     }
 
-    let line = if cmd == "transcribe" && args.len() >= 2 {
+    let line = if (cmd == "transcribe" || cmd == "transcribe-incremental") && args.len() >= 2 {
         let path = &args[1];
         let lang = args.get(2).map(String::as_str).unwrap_or("-");
-        format!("transcribe {lang} {path}")
+        format!("{cmd} {lang} {path}")
     } else {
         args.join(" ")
     };
@@ -4154,5 +4705,37 @@ Sink Input #144
 
         // Quiet stream below floor is not raised above its original volume
         assert_eq!(compute_duck_volumes(&[3000, 3000]), vec![3000, 3000]);
+    }
+
+    #[test]
+    fn trim_outer_silence_with_ranges_strips_edges_and_keeps_internal_pauses() {
+        let pcm: Vec<f32> = (0..100).map(|i| i as f32).collect();
+
+        let (empty_trim, empty_voiced) = trim_outer_silence_with_ranges(&pcm, &[]);
+        assert!(empty_trim.is_empty());
+        assert!(empty_voiced.is_empty());
+
+        let (single_trim, single_voiced) = trim_outer_silence_with_ranges(&pcm, &[(20, 50)]);
+        assert_eq!(single_trim.len(), 30);
+        assert_eq!(single_trim[0], 20.0);
+        assert_eq!(single_trim[29], 49.0);
+        assert_eq!(single_voiced, single_trim);
+
+        // Multiple ranges: outer silence stripped, internal gap [40..60) preserved in trimmed slice
+        // and omitted from concatenated voiced slice.
+        let (multi_trim, multi_voiced) = trim_outer_silence_with_ranges(&pcm, &[(15, 40), (60, 85)]);
+        assert_eq!(multi_trim.len(), 70);
+        assert_eq!(multi_trim[0], 15.0);
+        assert_eq!(multi_trim[69], 84.0);
+        assert_eq!(multi_voiced.len(), 50);
+        assert_eq!(multi_voiced[24], 39.0);
+        assert_eq!(multi_voiced[25], 60.0);
+
+        // Out-of-bounds ranges are safely clamped.
+        let (clamped_trim, clamped_voiced) = trim_outer_silence_with_ranges(&pcm, &[(90, 200)]);
+        assert_eq!(clamped_trim.len(), 10);
+        assert_eq!(clamped_trim[0], 90.0);
+        assert_eq!(clamped_trim[9], 99.0);
+        assert_eq!(clamped_voiced, clamped_trim);
     }
 }

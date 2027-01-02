@@ -4,13 +4,13 @@
 
 **Zero-VRAM, 100% on-device CPU speech-to-text dictation for Omarchy**, powered by [Telegram's TinyASR](https://huggingface.co/TelegramMessenger/TinyASR) pure-Rust SIMD engine.
 
-Dictate privately in **75 languages** (including English, Russian, Ukrainian, Arabic MSA + 11 dialects, Spanish, French, German, Chinese, Japanese, Korean, Hindi, Turkish, and more) with **~130 MB RAM**, **0 MB GPU VRAM**, fast CPU decoding (typically under 0.3s for short phrases on modern AVX2/NEON CPUs), and a native Quickshell UI that follows your Omarchy theme and language live.
+Dictate privately in **75 languages** (including English, Russian, Ukrainian, Arabic MSA + 11 dialects, Spanish, French, German, Chinese, Japanese, Korean, Hindi, Turkish, and more) with **~130 MB RAM** for the default single pack (~100 MB per additional loaded pack, with bounded glibc arenas and post-dictation memory trimming), **0 MB GPU VRAM**, fast CPU decoding (typically under 0.3s for short phrases on modern AVX2/NEON CPUs), and a native Quickshell UI that follows your Omarchy theme and language live.
 
 ---
 
 ## Features
 
-- **Zero GPU VRAM (~130 MB RAM)**: Runs entirely on CPU with native SIMD (`AVX2`/`NEON`) via a resident Rust daemon (`tinyasr-dictate`), freeing gigabytes of GPU memory for games, browsers, and local LLMs.
+- **Zero GPU VRAM (~130 MB RAM single pack)**: Runs entirely on CPU with native SIMD (`AVX2`/`NEON`) via a resident Rust daemon (`tinyasr-dictate`, ~100 MB per additional loaded language pack, bounded malloc arenas + post-dictation trimming), freeing gigabytes of GPU memory for games, browsers, and local LLMs.
 - **Native Omarchy Recording Overlay**:
   - **Multi-color Edge Glow**: Subtle 4-edge animated perimeter glow with 6 selectable palettes (**Aurora** default, Theme, Ocean, Emerald, Violet, Amber) and completion accent — click-through and unobtrusive.
   - **Floating Waveform Pill**: Real-time 9-bar audio level meter, active language badge, recording timer, and **live streaming transcription preview** (with automatic RTL support for Arabic, Hebrew, Persian, and Urdu).
